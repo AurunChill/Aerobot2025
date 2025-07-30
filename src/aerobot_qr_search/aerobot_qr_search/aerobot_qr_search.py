@@ -16,7 +16,8 @@ from mavros_msgs.srv import CommandBool, CommandTOL, SetMode
 from aerobot_qr_search.drone import Drone, MissionState, SearchPattern
 
 from aerobot_qr_search.sensors_mavros import sensor_qos, \
-    MavrosSensor, IMU_Sensor, Magnetometer, Barometer, GPS_Sensor
+    MavrosSensor, IMU_Sensor, Magnetometer, Barometer, GPS_Sensor, \
+    Lidar, Camera, CameraDown, DepthCamera, DepthCloud
 
 class AerobotQrSearch(Node):
     def __init__(self, drone_name: str = 'uav1'):
@@ -29,10 +30,16 @@ class AerobotQrSearch(Node):
         self.magnetometer = Magnetometer()
         self.barometer = Barometer()
         self.gps_sensor = GPS_Sensor()
+        self.lidar = Lidar()
+        self.camera = Camera()
+        self.camera_down = CameraDown()
+        self.depth_camera = DepthCamera()
+        self.depth_cloud = DepthCloud()
 
         sensors: list[MavrosSensor] = [
             self.imu_sensor, self.magnetometer, self.barometer,
-            self.gps_sensor
+            self.gps_sensor, self.lidar, self.camera, self.camera_down,
+            self.depth_camera, self.depth_cloud
         ]
 
         for sensor in sensors:
