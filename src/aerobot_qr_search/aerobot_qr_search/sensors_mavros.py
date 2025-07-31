@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 import cv2
 import numpy as np
 from cv_bridge import CvBridge
+from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 from mavros_msgs.msg import Altitude
 from sensor_msgs.msg import Imu, MagneticField, NavSatFix, LaserScan, Image, PointCloud2
@@ -27,16 +28,32 @@ class MavrosSensor(ABC):
     TOPIC: str
     msg_type: type
 
+    def __init__(self, drone_name: str, node: Node):
+        self.node = node
+        self.drone_name = drone_name
+        self.data = None
+        
+        # Create subscriber with QoS profile
+        self.subscription = node.create_subscription(
+            self.msg_type,
+            self.drone_name + self.TOPIC,
+            self.subscribe_callback,
+            sensor_qos
+        )
+        
+        self.node.get_logger().info(f'Subscribed to {self.drone_name + self.TOPIC}')
+
     @abstractmethod
     def subscribe_callback(self, data):
+        """Abstract callback method for subscription"""
         pass
-
 
 class IMU_Sensor(MavrosSensor):
     TOPIC = '/mavros/imu/data'
-    def __init__(self):
-        self.msg_type = Imu
-        self.data: Imu = None
+    msg_type = Imu
+
+    def __init__(self, drone_name: str, node: Node):
+        super().__init__(drone_name=drone_name, node=node)
 
     def get_time(self) -> Time:
         """Returns time in seconds and nanoseconds:
@@ -118,9 +135,9 @@ class IMU_Sensor(MavrosSensor):
 
 class Magnetometer(MavrosSensor):
     TOPIC = '/mavros/imu/mag'
-    def __init__(self):
-        self.msg_type = MagneticField
-        self.data: MagneticField = None
+    msg_type = MagneticField
+    def __init__(self, drone_name: str, node: Node):
+        super().__init__(drone_name=drone_name, node=node)
 
     def get_magnetic_field(self) -> Vector3:
         """Returns magnetic field in Tesla:
@@ -160,9 +177,9 @@ class Magnetometer(MavrosSensor):
 
 class Barometer(MavrosSensor):
     TOPIC = '/mavros/altitude'
-    def __init__(self):
-        self.msg_type = Altitude
-        self.data: Altitude = None
+    msg_type = Altitude
+    def __init__(self, drone_name: str, node: Node):
+        super().__init__(drone_name=drone_name, node=node)
 
     def get_relative_altitude(self) -> float:
         """Returns relative altitude in meters"""
@@ -193,9 +210,10 @@ class Barometer(MavrosSensor):
 
 class GPS_Sensor(MavrosSensor):
     TOPIC = '/mavros/global_position/global'
-    def __init__(self):
-        self.msg_type = NavSatFix
-        self.data: NavSatFix = None
+    msg_type = NavSatFix
+
+    def __init__(self, drone_name: str, node: Node):
+        super().__init__(drone_name=drone_name, node=node)
 
     def get_latitude(self) -> float:
         """Returns latitude in degrees"""
@@ -232,9 +250,10 @@ class GPS_Sensor(MavrosSensor):
 
 class Lidar(MavrosSensor):
     TOPIC = '/scan'
-    def __init__(self):
-        self.msg_type = LaserScan
-        self.data: LaserScan = None
+    msg_type = LaserScan
+
+    def __init__(self, drone_name: str, node: Node):
+        super().__init__(drone_name=drone_name, node=node)
 
     def get_angle_min(self) -> float:
         """Returns minimum angle in radians"""
@@ -346,9 +365,10 @@ class Lidar(MavrosSensor):
 
 class Camera(MavrosSensor):
     TOPIC = '/camera'
-    def __init__(self):
-        self.msg_type = Image
-        self.data: Image = None
+    msg_type = Image
+
+    def __init__(self, drone_name: str, node: Node):
+        super().__init__(drone_name, node)
         self.bridge = CvBridge()
 
     def get_width(self) -> int:
@@ -404,7 +424,7 @@ class Camera(MavrosSensor):
     
     def subscribe_callback(self, data: Image):
         self.data = data
-        self.visualize()
+        # self.visualize()
         # self.print_full_info()
 
 
@@ -412,15 +432,15 @@ class CameraDown(Camera):
     TOPIC = '/camera_down'
     def subscribe_callback(self, data):
         self.data = data
-        self.visualize(window_name='Camera Down Feed')
+        # self.visualize(window_name='Camera Down Feed')
         # self.print_full_info()
 
 
 class DepthCamera(MavrosSensor):
     TOPIC = '/depth_camera'
-    def __init__(self):
-        self.msg_type = Image
-        self.data: Image = None
+    msg_type = Image
+    def __init__(self, drone_name: str, node: Node):
+        super().__init__(drone_name, node)
         self.bridge = CvBridge()
 
     def get_width(self) -> int:
@@ -529,9 +549,10 @@ class DepthCamera(MavrosSensor):
 
 class DepthCloud(MavrosSensor):
     TOPIC = '/depth/cloud'
-    def __init__(self):
-        self.msg_type = PointCloud2
-        self.data: PointCloud2 = None
+    msg_type = PointCloud2
+
+    def __init__(self, drone_name: str, node: Node):
+        super().__init__(drone_name, node)
 
     def get_width(self) -> int:
         """Returns point cloud width"""
