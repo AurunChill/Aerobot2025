@@ -5,7 +5,9 @@ from rclpy.node import Node
 import cv2
 
 from aerobot_qr_search.drone import Drone
-from aerobot_qr_search.mission_controller import MissionController, MissionType
+from aerobot_qr_search.mission_controller import MissionController
+from aerobot_qr_search.missions import DebugMission
+
 
 
 class AerobotQrSearch(Node):
@@ -15,8 +17,9 @@ class AerobotQrSearch(Node):
             drone_name=drone_name, 
             node=self
         )
+        mission = DebugMission()
         controller = MissionController(drone=drone)
-        Timer(5.0, controller.start_mission, [MissionType.TAKEOFF_FORWARD_RETURN]).start()
+        Timer(5.0, controller.start_mission, [mission]).start()
 
 
 def main(args=None):
