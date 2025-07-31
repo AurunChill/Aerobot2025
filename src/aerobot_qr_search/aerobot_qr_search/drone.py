@@ -1,11 +1,13 @@
 from rclpy.node import Node
 
-from aerobot_qr_search.sensors_mavros import \
+from aerobot_qr_search.aerobot_qr_search.mavros_sensors import \
     IMU_Sensor, Magnetometer, Barometer, GPS_Sensor, \
-    Lidar, Camera, CameraDown, DepthCamera, DepthCloud, LocalPositionSensor
-from aerobot_qr_search.services_mavros import  \
+    LocalPositionSensor
+from aerobot_qr_search.mavros_lidar import Lidar
+from aerobot_qr_search.mavros_cams import Camera, CameraDown, DepthCamera, DepthCloud
+from aerobot_qr_search.aerobot_qr_search.mavros_services import  \
     ArmingClient, LandClient, TakeoffClient, SetModeClient
-from aerobot_qr_search.setpoints import \
+from aerobot_qr_search.aerobot_qr_search.mavros_setpoints import \
     PositionSetpoint, VelocitySetpoint, AttitudeSetpoint, \
     ThrustSetpoint, NavigationSetpoints
 

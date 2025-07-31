@@ -51,7 +51,7 @@ class MissionController:
         # Create timer for OFFBOARD setpoint publishing (20Hz = 50ms) 
         self.setpoint_timer = self.node.create_timer(0.05, self._setpoint_callback)
         self.logger.info("MissionController initialized with sensor feedback")
-    
+
     def start_mission(self, mission_type: MissionType = MissionType.TAKEOFF_FORWARD_RETURN):
         """Start specified mission type"""
         if self.status == MissionStatus.ACTIVE:
@@ -61,7 +61,9 @@ class MissionController:
         self.logger.info(f"Starting mission: {mission_type.value}")
         self.current_mission_type = mission_type
         self.status = MissionStatus.STARTING
-        
+
+        self.start_cams()
+
         # Get initial yaw in NED system (from IMU)
         self.initial_yaw = self.drone.imu_sensor.get_yaw()
         self.logger.info(f"Initial yaw recorded: {self.initial_yaw:.1f}° (NED system)")
@@ -72,6 +74,14 @@ class MissionController:
         self.mission_thread.start()
         
         return True
+    
+    def start_cams(self):
+        self.drone.camera.start_camera_visualization(window_name='Camera Feed', size=(640, 480))
+        self.drone.camera_down.start_camera_visualization(window_name='Camera Down Feed', size=(640, 480))
+
+    def stop_cams(self):
+        self.drone.camera.stop_camera_visualization()
+        self.drone.camera_down.stop_camera_visualization()
     
     def stop_mission(self):
         """Stop current mission and hover"""
@@ -166,9 +176,11 @@ class MissionController:
             self.logger.info("Mission completed successfully!")
             
             # Disarm
-            time.sleep(3)
+            self.drone.land_client.land()
+            time.sleep(5)
             self.drone.arming_client.disarm()
             self.logger.info("Drone disarmed")
+            self.stop_cams()
             self.logger.info("Total mission time: {:.2f}s".format(time.time() - self.mission_start_time))
         except Exception as e:
             self.logger.error(f"Mission failed: {e}")
