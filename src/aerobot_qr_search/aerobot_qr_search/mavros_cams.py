@@ -11,7 +11,7 @@ from cv_bridge import CvBridge
 from sensor_msgs.msg import Image, PointCloud2
 from rclpy.node import Node
 
-from aerobot_qr_search.aerobot_qr_search.mavros_sensors import MavrosSensor
+from aerobot_qr_search.mavros_sensors import MavrosSensor
 
 
 _gui_thread = None
