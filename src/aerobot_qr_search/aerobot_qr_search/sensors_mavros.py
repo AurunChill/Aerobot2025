@@ -11,7 +11,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 from mavros_msgs.msg import Altitude
 from sensor_msgs.msg import Imu, MagneticField, NavSatFix, LaserScan, Image, PointCloud2
-from geometry_msgs.msg import Vector3, Quaternion
+from geometry_msgs.msg import Vector3, Quaternion, PoseStamped
 from builtin_interfaces.msg import Time
 import matplotlib.pyplot as plt
 
@@ -32,6 +32,8 @@ class MavrosSensor(ABC):
         self.node = node
         self.drone_name = drone_name
         self.data = None
+        self.logger = self.node.get_logger()
+        
         
         # Create subscriber with QoS profile
         self.subscription = node.create_subscription(
@@ -41,12 +43,52 @@ class MavrosSensor(ABC):
             sensor_qos
         )
         
-        self.node.get_logger().info(f'Subscribed to {self.drone_name + self.TOPIC}')
+        self.logger.info(f'Subscribed to {self.drone_name + self.TOPIC}')
 
     @abstractmethod
     def subscribe_callback(self, data):
         """Abstract callback method for subscription"""
         pass
+
+class LocalPositionSensor(MavrosSensor):
+    TOPIC = '/mavros/local_position/pose'
+    msg_type = PoseStamped
+
+    def __init__(self, drone_name: str, node: Node):
+        super().__init__(drone_name=drone_name, node=node)
+    
+    def get_position(self) -> Vector3:
+        """Returns position in m:
+        x: float
+        y: float
+        z: float"""
+        return self.data.pose.position
+    
+    def get_orientation(self) -> Quaternion:
+        """Returns orientation in quaternion:
+        x: float
+        y: float
+        z: float
+        w: float"""
+        return self.data.pose.orientation
+    
+    def print_full_info(self):
+        """Prints full local position data"""
+        self.logger.info('-' * 50)
+        self.logger.info('LOCAL POSITION DATA')
+        self.logger.info(str(self))
+        self.logger.info('-' * 50)
+    
+    def __str__(self):
+        """Returns local position data in readable format"""
+        position = self.get_position()
+        orientation = self.get_orientation()
+        return f'Position: x={position.x:.2f}, y={position.y:.2f}, z={position.z:.2f}\n' \
+            f'Orientation: x={orientation.x:.2f}, y={orientation.y:.2f}, z={orientation.z:.2f}, w={orientation.w:.2f}'
+    
+    def subscribe_callback(self, data: NavSatFix):
+        self.data = data
+        # self.print_full_info()
 
 class IMU_Sensor(MavrosSensor):
     TOPIC = '/mavros/imu/data'
@@ -60,6 +102,7 @@ class IMU_Sensor(MavrosSensor):
         sec: int
         nanosec: int"""
         return self.data.header.stamp
+    
     def get_time_readable(self, timezone_offset: int = 3) -> str:
         """Returns time in readable format"""
         unix_time = self.data.header.stamp.sec
@@ -115,10 +158,10 @@ class IMU_Sensor(MavrosSensor):
 
     def print_full_info(self):
         """Prints full IMU data"""
-        print('-' * 50)
-        print('IMU DATA')
-        print(self)
-        print('-' * 50)
+        self.logger.info('-' * 50)
+        self.logger.info('IMU DATA')
+        self.logger.info(str(self))
+        self.logger.info('-' * 50)
 
     def __str__(self) -> str:
         """Returns IMU data in readable format"""
@@ -158,10 +201,10 @@ class Magnetometer(MavrosSensor):
     
     def print_full_info(self):
         """Prints full magnetometer data"""
-        print('-' * 50)
-        print('MAGNETOMETER DATA')
-        print(self)
-        print('-' * 50)
+        self.logger.info('-' * 50)
+        self.logger.info('MAGNETOMETER DATA')
+        self.logger.info(str(self))
+        self.logger.info('-' * 50)
     
     def __str__(self) -> str:
         """Returns magnetometer data in readable format"""
@@ -191,10 +234,10 @@ class Barometer(MavrosSensor):
     
     def print_full_info(self):
         """Prints full barometer data"""
-        print('-' * 50)
-        print('BAROMETER DATA')
-        print(self)
-        print('-' * 50)
+        self.logger.info('-' * 50)
+        self.logger.info('BAROMETER DATA')
+        self.logger.info(str(self))
+        self.logger.info('-' * 50)
     
     def __str__(self) -> str:
         """Returns barometer data in readable format"""
@@ -229,10 +272,10 @@ class GPS_Sensor(MavrosSensor):
     
     def print_full_info(self):
         """Prints full GPS data"""
-        print('-' * 50)
-        print('GPS DATA')
-        print(self)
-        print('-' * 50)
+        self.logger.info('-' * 50)
+        self.logger.info('GPS DATA')
+        self.logger.info(str(self))
+        self.logger.info('-' * 50)
     
     def __str__(self) -> str:
         """Returns GPS data in readable format"""
@@ -299,10 +342,10 @@ class Lidar(MavrosSensor):
     
     def print_full_info(self):
         """Prints full lidar data"""
-        print('-' * 50)
-        print('LIDAR DATA')
-        print(self)
-        print('-' * 50)
+        self.logger.info('-' * 50)
+        self.logger.info('LIDAR DATA')
+        self.logger.info(str(self))
+        self.logger.info('-' * 50)
 
     def visualize(self, plot_type='cartesian'):
         """
@@ -397,7 +440,7 @@ class Camera(MavrosSensor):
             cv_image = self.bridge.imgmsg_to_cv2(self.data, "bgr8")
             return cv_image
         except Exception as e:
-            print(f"Error converting image: {e}")
+            self.logger.info(f"Error converting image: {e}")
             return None
     
     def visualize(self, window_name: str = 'Camera Feed', size: tuple = (320, 240)):
@@ -410,10 +453,10 @@ class Camera(MavrosSensor):
     
     def print_full_info(self):
         """Prints full camera data"""
-        print('-' * 50)
-        print('CAMERA DATA')
-        print(self)
-        print('-' * 50)
+        self.logger.info('-' * 50)
+        self.logger.info('CAMERA DATA')
+        self.logger.info(str(self))
+        self.logger.info('-' * 50)
     
     def __str__(self) -> str:
         """Returns camera data in readable format"""
@@ -467,7 +510,7 @@ class DepthCamera(MavrosSensor):
                 depth_image = self.bridge.imgmsg_to_cv2(self.data, "passthrough")
             return depth_image
         except Exception as e:
-            print(f"Error converting depth image: {e}")
+            self.logger.info(f"Error converting depth image: {e}")
             return None
     
     def get_max_depth(self) -> float:
@@ -501,7 +544,7 @@ class DepthCamera(MavrosSensor):
                 valid_depths = depth_image[valid_mask]
                 min_depth = np.min(valid_depths)
                 max_depth = np.max(valid_depths)
-                print(f"Depth range: {min_depth:.2f}m - {max_depth:.2f}m")
+                self.logger.info(f"Depth range: {min_depth:.2f}m - {max_depth:.2f}m")
                 # Normalize only valid values
                 if max_depth > min_depth:
                     # Scale to 0-255 range
@@ -521,15 +564,15 @@ class DepthCamera(MavrosSensor):
                 cv2.putText(black_image, "No valid depth data", (10, 30), 
                         cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
                 cv2.imshow('Depth Camera', black_image)
-                print("No valid depth data received")
+                self.logger.info("No valid depth data received")
             cv2.waitKey(1)
     
     def print_full_info(self):
         """Prints full depth camera data"""
-        print('-' * 50)
-        print('DEPTH CAMERA DATA')
-        print(self)
-        print('-' * 50)
+        self.logger.info('-' * 50)
+        self.logger.info('DEPTH CAMERA DATA')
+        self.logger.info(str(self))
+        self.logger.info('-' * 50)
     
     def __str__(self) -> str:
         """Returns depth camera data in readable format"""
@@ -651,10 +694,10 @@ class DepthCloud(MavrosSensor):
     
     def print_full_info(self):
         """Prints full point cloud data"""
-        print('-' * 50)
-        print('DEPTH CLOUD DATA')
-        print(self)
-        print('-' * 50)
+        self.logger.info('-' * 50)
+        self.logger.info('DEPTH CLOUD DATA')
+        self.logger.info(str(self))
+        self.logger.info('-' * 50)
     
     def __str__(self) -> str:
         """Returns point cloud data in readable format"""

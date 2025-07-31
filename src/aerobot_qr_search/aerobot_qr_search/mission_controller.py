@@ -24,47 +24,50 @@ class MissionStatus(Enum):
 class MissionController:
     """
     Handles OFFBOARD missions using existing Drone architecture
-    Uses drone.position_sp, drone.velocity_sp, drone.arming_client etc.
+    Uses sensor feedback to check waypoint completion - NO TIME DEPENDENCE
     """
     
     def __init__(self, drone: Drone):
-        """
-        Initialize MissionController using existing Drone object
-        drone: Drone object with all sensors, services, and setpoints already initialized
-        """
+        """Initialize MissionController using existing Drone object"""
         self.drone = drone
         self.node = drone.node
+        self.logger = drone.logger
         
         # Mission state
         self.status = MissionStatus.INACTIVE
         self.current_mission_type = None
         self.mission_waypoints = []
-        self.current_waypoint = 0
+        self.cur_waypoint_counter = 0
         self.mission_start_time = None
         self.mission_thread = None
+        self.waypoint_reached_time = None
+
+        self.initial_yaw = None
+        
+        # Tolerances for waypoint completion
+        self.position_tolerance = 0.8  # meters
+        self.yaw_tolerance = 15.0      # degrees
         
         # Create timer for OFFBOARD setpoint publishing (20Hz = 50ms) 
-        # This is MANDATORY for OFFBOARD mode
         self.setpoint_timer = self.node.create_timer(0.05, self._setpoint_callback)
-        self.node.get_logger().info("MissionController initialized")
+        self.logger.info("MissionController initialized with sensor feedback")
     
     def start_mission(self, mission_type: MissionType = MissionType.TAKEOFF_FORWARD_RETURN):
-        """
-        Start specified mission type
-        This is the ONLY method you need to call!
-        """
+        """Start specified mission type"""
         if self.status == MissionStatus.ACTIVE:
-            self.node.get_logger().warning("Mission already active! Stop current mission first.")
+            self.logger.warning("Mission already active!")
             return False
         
-        self.node.get_logger().info(f"Starting mission: {mission_type.value}")
+        self.logger.info(f"Starting mission: {mission_type.value}")
         self.current_mission_type = mission_type
         self.status = MissionStatus.STARTING
         
-        # Load waypoints for selected mission
+        # Get initial yaw in NED system (from IMU)
+        self.initial_yaw = self.drone.imu_sensor.get_yaw()
+        self.logger.info(f"Initial yaw recorded: {self.initial_yaw:.1f}° (NED system)")
         self._load_mission_waypoints(mission_type)
         
-        # Start mission in separate thread
+        # Start mission sequence
         self.mission_thread = threading.Thread(target=self._execute_mission_sequence, daemon=True)
         self.mission_thread.start()
         
@@ -72,202 +75,192 @@ class MissionController:
     
     def stop_mission(self):
         """Stop current mission and hover"""
-        self.node.get_logger().info("Stopping mission...")
+        self.logger.info("Stopping mission...")
         self.status = MissionStatus.INACTIVE
-        self.drone.velocity_sp.hover()  # Use drone's velocity setpoint
+        self.drone.velocity_sp.hover()
     
     def emergency_stop(self):
         """Emergency stop - immediate hover"""
-        self.node.get_logger().warning("EMERGENCY STOP!")
+        self.logger.warning("EMERGENCY STOP!")
         self.status = MissionStatus.EMERGENCY_STOP
-        self.drone.velocity_sp.emergency_stop()  # Use drone's emergency stop
+        self.drone.velocity_sp.emergency_stop()
     
-    def get_status(self) -> str:
-        """Get current mission status as string"""
-        if self.status == MissionStatus.INACTIVE:
-            return "Mission inactive"
-        elif self.status == MissionStatus.STARTING:
-            return "Mission starting..."
-        elif self.status == MissionStatus.ACTIVE:
-            if self.mission_start_time:
-                elapsed = time.time() - self.mission_start_time
-                total_waypoints = len(self.mission_waypoints)
-                progress_pct = int((self.current_waypoint / total_waypoints) * 100) if total_waypoints > 0 else 0
-                return (f"Mission: {self.current_mission_type.value} | "
-                       f"Progress: {progress_pct}% ({self.current_waypoint}/{total_waypoints}) | "
-                       f"Time: {elapsed:.1f}s")
-            return "Mission active"
-        else:
-            return f"Mission {self.status.value}"
+    def _ned_to_enu_yaw(self, yaw_ned_deg: float) -> float:
+        """
+        Convert yaw from NED to ENU coordinate system
+        NED: 0° = North, 90° = East
+        ENU: 0° = East, 90° = North
+        Conversion: ENU = (90 - NED) % 360
+        """
+        return (90.0 - yaw_ned_deg) % 360.0
     
     def _setpoint_callback(self):
-        """
-        Called at 20Hz - REQUIRED for OFFBOARD mode
-        Automatically publishes setpoints to prevent failsafe
-        """
+        """Called at 20Hz - publishes setpoints and checks waypoint completion"""
         if self.status == MissionStatus.ACTIVE:
             self._execute_current_waypoint()
         elif self.status == MissionStatus.STARTING:
-            # During startup, hover at takeoff position
-            self.drone.position_sp.publish_setpoint(0.0, 0.0, 2.0, 0.0)
+            # During startup, hover at takeoff position with initial yaw
+            if self.initial_yaw is not None:
+                # Convert initial yaw from NED to ENU for publish_setpoint
+                initial_yaw_enu = self._ned_to_enu_yaw(self.initial_yaw)
+                initial_yaw_rad = math.radians(initial_yaw_enu)
+                self.drone.position_sp.publish_setpoint(0.0, 0.0, 2.0, initial_yaw_rad)
+            else:
+                self.drone.position_sp.publish_setpoint(0.0, 0.0, 2.0, 0.0)
         else:
-            # Default: hover at safe altitude to prevent failsafe
+            # Default: hover to prevent failsafe
             self.drone.position_sp.publish_setpoint(0.0, 0.0, 2.0, 0.0)
     
     def _load_mission_waypoints(self, mission_type: MissionType):
-        """Load waypoints for specified mission type"""
+        """Load waypoints - ONLY coordinates and yaw, NO time dependence"""
         if mission_type == MissionType.TAKEOFF_FORWARD_RETURN:
-            # Original mission: takeoff → forward 40m → turn 180° → back 40m → turn 180° → land
             self.mission_waypoints = [
-                # (x, y, z, yaw_deg, duration_seconds)
-                (0.0, 0.0, 2.0, 0.0, 20.0),   # Initial hover
-                (0.0, 0.0, 10.0, 0.0, 20.0),  # Climb to 10m
-                (10.0, 0.0, 10.0, 0.0, 20.0), # Forward 10m
-                (20.0, 0.0, 10.0, 0.0, 20.0), # Forward 20m
-                (30.0, 0.0, 10.0, 0.0, 20.0), # Forward 30m
-                (40.0, 0.0, 10.0, 0.0, 20.0), # Forward 40m
-                (40.0, 0.0, 10.0, 90.0, 20.0), # Turn 90°
-                (40.0, 0.0, 10.0, 180.0, 20.0), # Turn 180°
-                (30.0, 0.0, 10.0, 180.0, 20.0), # Back 10m
-                (20.0, 0.0, 10.0, 180.0, 20.0), # Back 20m
-                (10.0, 0.0, 10.0, 180.0, 20.0), # Back 30m
-                (0.0, 0.0, 10.0, 180.0, 20.0),  # Back to origin
-                (0.0, 0.0, 10.0, 90.0, 20.0),  # Turn 90°
-                (0.0, 0.0, 10.0, 0.0, 20.0),   # Turn to 0°
-                (0.0, 0.0, 5.0, 0.0, 20.0),    # Descend to 5m
-                (0.0, 0.0, 2.0, 0.0, 20.0),    # Descend to 2m
-                (0.0, 0.0, 0.5, 0.0, 20.0),    # Slow descent
-                (0.0, 0.0, 0.0, 0.0, 20.0),    # Landing
+                # (x, y, z, relative_yaw_deg, hold_time_seconds)
+                (0.0, 0.0, 10.0, 0.0, 2.0),     # Climb to 10m - hold 2s
+                (40.0, 0.0, 10.0, 0.0, 2.0),    # Forward 40m - hold 2s
+                (40.0, 0.0, 10.0, 180.0, 3.0),  # Turn 180° - hold 3s for turn
+                (0.0, 0.0, 10.0, 180.0, 2.0),   # Back to origin - hold 2s
+                (0.0, 0.0, 10.0, 0.0, 3.0),     # Turn back to north - hold 3s
+                (0.0, 0.0, 0.3, 0.0, 4.0),      # Near ground - hold 1s
+                (0.0, 0.0, 0.0, 0.0, 7.0),      # Landing - no hold (0s)
             ]
-        self.node.get_logger().info(f"Loaded {len(self.mission_waypoints)} waypoints for {mission_type.value}")
+        
+        self.logger.info(f"Loaded {len(self.mission_waypoints)} waypoints")
     
     def _execute_mission_sequence(self):
-        """Execute the complete OFFBOARD mission sequence using Drone services"""
+        """Execute complete OFFBOARD mission using sensor feedback"""
         try:
-            # Step 1: Start setpoint stream
-            self.node.get_logger().info("Starting setpoint stream...")
-            self.current_waypoint = 0
+            # Initialize mission
+            self.logger.info("Starting setpoint stream...")
+            self.cur_waypoint_counter = 0
             self.mission_start_time = time.time()
-            
-            # Give time for setpoint stream to stabilize
+            self.waypoint_reached_time = None
             time.sleep(2)
             
-            # Step 2: Set OFFBOARD mode using drone's service
-            self.node.get_logger().info("Setting OFFBOARD mode...")
+            # Set OFFBOARD mode
+            self.logger.info("Setting OFFBOARD mode...")
             success = self.drone.set_mode_client.set_offboard_mode()
             if not success:
-                self.node.get_logger().error("Failed to set OFFBOARD mode!")
                 self.status = MissionStatus.FAILED
                 return
-            
             time.sleep(1)
             
-            # Step 3: Arm drone using drone's service
-            self.node.get_logger().info("Arming drone...")
+            # Arm drone
+            self.logger.info("Arming drone...")
             success = self.drone.arming_client.arm()
             if not success:
-                self.node.get_logger().error("Failed to arm drone!")
                 self.status = MissionStatus.FAILED
                 return
             
-            # Step 4: Mission is now active
+            # Mission active
             self.status = MissionStatus.ACTIVE
-            self.node.get_logger().info(f"Mission {self.current_mission_type.value} started successfully!")
+            self.logger.info("Mission started - using sensor feedback!")
             
-            # Step 5: Monitor mission progress
-            total_duration = sum(wp[4] for wp in self.mission_waypoints)
-            start_time = time.time()
-            
+            # Wait for mission completion (sensor-based, not time-based)
             while (self.status == MissionStatus.ACTIVE and 
-                   self.current_waypoint < len(self.mission_waypoints)):
-                
-                elapsed = time.time() - start_time
-                if elapsed > total_duration + 10:  # Safety timeout
-                    self.node.get_logger().warning("Mission timeout reached!")
-                    break
-                
-                # Log progress every 10 seconds
-                if int(elapsed) % 10 == 0:
-                    self.node.get_logger().info(self.get_status())
-                
+                   self.cur_waypoint_counter < len(self.mission_waypoints)):
                 time.sleep(1)
             
-            # Step 6: Mission completed
-            if self.status == MissionStatus.ACTIVE:
-                self.status = MissionStatus.COMPLETED
-                self.node.get_logger().info("Mission completed successfully!")
+            # Mission completed
+            self.status = MissionStatus.COMPLETED
+            self.logger.info("Mission completed successfully!")
             
-            # Step 7: Disarm drone using drone's service
+            # Disarm
             time.sleep(3)
             self.drone.arming_client.disarm()
-            self.node.get_logger().info("Drone disarmed")
-            
+            self.logger.info("Drone disarmed")
+            self.logger.info("Total mission time: {:.2f}s".format(time.time() - self.mission_start_time))
         except Exception as e:
-            self.node.get_logger().error(f"Mission failed with exception: {e}")
+            self.logger.error(f"Mission failed: {e}")
             self.status = MissionStatus.FAILED
             self.emergency_stop()
     
     def _execute_current_waypoint(self):
-        """Execute current waypoint based on mission timeline"""
-        if not self.mission_waypoints or self.current_waypoint >= len(self.mission_waypoints):
+        """
+        Execute current waypoint and check completion using sensor data
+        """
+        if not self.mission_waypoints or self.cur_waypoint_counter >= len(self.mission_waypoints):
             return
+        
+        # FIXED: Correct waypoint unpacking
+        tx, ty, tz, tyaw, hold_time = self.mission_waypoints[self.cur_waypoint_counter]
+        
+        # Calculate target absolute yaw in NED system (relative to initial position)
+        target_absolute_yaw_ned = (self.initial_yaw + tyaw) % 360
+        
+        # COORDINATE SYSTEM CONVERSION: Convert from NED to ENU for publish_setpoint
+        # IMU returns yaw in NED (0° = North, 90° = East)
+        # publish_setpoint expects ENU (0° = East, 90° = North)
+        # Conversion formula: ENU = (90 - NED) % 360
+        target_absolute_yaw_enu = self._ned_to_enu_yaw(target_absolute_yaw_ned)
+        yaw_rad = math.radians(target_absolute_yaw_enu)
+        
+        # Send setpoint with converted yaw
+        self.drone.position_sp.publish_setpoint(x=tx, y=ty, z=tz, yaw=yaw_rad)
+        
+        # Debug logging
+        self.logger.debug(f"Waypoint {self.cur_waypoint_counter+1}: "
+                         f"relative_yaw={tyaw}° target_ned={target_absolute_yaw_ned:.1f}° "
+                         f"target_enu={target_absolute_yaw_enu:.1f}° rad={yaw_rad:.3f}")
+        
+        # Check waypoint completion (using NED values for comparison)
+        if self._is_waypoint_reached(tx, ty, tz, tyaw):
+            if self.waypoint_reached_time is None:
+                self.waypoint_reached_time = time.time()
+                self.logger.info(f"✓ Waypoint {self.cur_waypoint_counter+1} REACHED! "
+                                 f"Target: ({tx}, {ty}, {tz}) yaw={tyaw}° "
+                                 f"(abs_ned: {target_absolute_yaw_ned:.1f}°) "
+                                 f"Holding for {hold_time}s...")
             
-        # Calculate elapsed time since mission start
-        elapsed_time = time.time() - self.mission_start_time
-        
-        # Calculate cumulative time for current waypoint
-        cumulative_time = 0
-        for i in range(self.current_waypoint + 1):
-            cumulative_time += self.mission_waypoints[i][4]
-        
-        # Check if it's time to move to next waypoint
-        if elapsed_time >= cumulative_time and self.current_waypoint < len(self.mission_waypoints) - 1:
-            self.current_waypoint += 1
-            x, y, z, yaw, duration = self.mission_waypoints[self.current_waypoint]
-            self.node.get_logger().info(f"→ Waypoint {self.current_waypoint}: "
-                                      f"({x:.1f}, {y:.1f}, {z:.1f}m, {yaw:.0f}°)")
-        
-        # Publish current waypoint setpoint using drone's position setpoint
-        if self.current_waypoint < len(self.mission_waypoints):
-            x, y, z, yaw, duration = self.mission_waypoints[self.current_waypoint]
-            yaw_rad = math.radians(yaw)
-            self.drone.position_sp.publish_setpoint(x, y, z, yaw_rad)
+            # Wait for hold time
+            if hold_time <= 0 or (time.time() - self.waypoint_reached_time >= hold_time):
+                self.cur_waypoint_counter += 1
+                self.waypoint_reached_time = None
+                if self.cur_waypoint_counter < len(self.mission_waypoints):
+                    self.logger.info(f"Moving to waypoint {self.cur_waypoint_counter + 1}")
     
-    def get_sensor_data(self):
-        """Get current sensor data from drone - useful for debugging"""
-        data = {}
-        try:
-            if self.drone.imu_sensor.data:
-                data['yaw'] = self.drone.imu_sensor.get_yaw()
-            if self.drone.gps_sensor.data:
-                data['gps'] = {
-                    'lat': self.drone.gps_sensor.get_latitude(),
-                    'lon': self.drone.gps_sensor.get_longitude(),
-                    'alt': self.drone.gps_sensor.get_altitude()
-                }
-            if self.drone.barometer.data:
-                data['altitude'] = self.drone.barometer.get_relative_altitude()
-        except:
-            pass
-        return data
-    
-    def enable_sensor_visualization(self):
-        """Enable real-time sensor visualization during mission"""
-        # Uncomment visualizations in sensor callbacks
-        if hasattr(self.drone.lidar, 'visualize'):
-            # Enable lidar visualization
-            original_callback = self.drone.lidar.subscribe_callback
-            def new_callback(data):
-                original_callback(data)
-                if self.status == MissionStatus.ACTIVE:
-                    self.drone.lidar.visualize()
-            self.drone.lidar.subscribe_callback = new_callback
+    def _is_waypoint_reached(self, target_x: float, target_y: float, 
+                           target_z: float, target_yaw_relative: float) -> bool:
+        """
+        Check if waypoint is reached using REAL SENSOR DATA
+        All comparisons done in NED system (same as IMU output)
+        """
+        current_pos = self.drone.loc_pos_sensor.get_position()        
+        current_yaw_ned = self.drone.imu_sensor.get_yaw()  # Already in NED system
         
-        if hasattr(self.drone.camera, 'visualize'):
-            # Enable camera visualization
-            original_callback = self.drone.camera.subscribe_callback
-            def new_callback(data):
-                original_callback(data)
-                if self.status == MissionStatus.ACTIVE:
-                    self.drone.camera.visualize()
-            self.drone.camera.subscribe_callback = new_callback
+        # Calculate absolute target yaw in NED system
+        target_abs_yaw_ned = (self.initial_yaw + target_yaw_relative) % 360
+
+        # Calculate 3D distance error
+        pos_error = math.sqrt((current_pos.x - target_x)**2 + 
+                              (current_pos.y - target_y)**2 + 
+                              (current_pos.z - target_z)**2)
+
+        # Calculate yaw error in NED system (handle 360° wrap-around)
+        yaw_error = abs(current_yaw_ned - target_abs_yaw_ned)
+        if yaw_error > 180:
+            yaw_error = 360 - yaw_error
+            
+        # Check tolerances
+        position_ok = pos_error < self.position_tolerance
+        yaw_ok = yaw_error < self.yaw_tolerance
+
+        # Debug logging for waypoint progress
+        if self.cur_waypoint_counter < len(self.mission_waypoints):
+            self.logger.debug(f"Waypoint {self.cur_waypoint_counter+1} check: "
+                             f"pos_error={pos_error:.2f}m (ok:{position_ok}) "
+                             f"yaw_error={yaw_error:.1f}° (ok:{yaw_ok}) "
+                             f"current_ned={current_yaw_ned:.1f}° target_ned={target_abs_yaw_ned:.1f}°")
+
+        return position_ok and yaw_ok
+    
+    def print_sensor_debug(self):
+        """Print detailed sensor information"""
+        current_yaw_ned = self.drone.imu_sensor.get_yaw()
+        current_yaw_enu = self._ned_to_enu_yaw(current_yaw_ned)
+        
+        self.logger.info(f"Current yaw: {current_yaw_ned:.1f}° (NED), {current_yaw_enu:.1f}° (ENU)")
+        self.logger.info(f"Initial yaw: {self.initial_yaw:.1f}° (NED)")
+        
+        self.drone.loc_pos_sensor.print_full_info()
+        self.drone.barometer.print_full_info()

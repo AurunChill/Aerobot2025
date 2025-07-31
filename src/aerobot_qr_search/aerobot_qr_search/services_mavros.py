@@ -13,14 +13,15 @@ class MavrosService(ABC):
     def __init__(self, drone_name: str, node: Node):
         self.node = node
         self.drone_name = drone_name
+        self.logger = self.node.get_logger()
         self.client = node.create_client(self.srv_type, self.drone_name + self.TOPIC)
         self.wait_for_service()
 
     def wait_for_service(self):
         """Wait for service to become available"""
-        self.node.get_logger().info(f'Waiting for {self.drone_name + self.TOPIC} service...')
+        self.logger.info(f'Waiting for {self.drone_name + self.TOPIC} service...')
         self.client.wait_for_service()
-        self.node.get_logger().info(f'{self.drone_name + self.TOPIC} service ready!')
+        self.logger.info(f'{self.drone_name + self.TOPIC} service ready!')
 
     @abstractmethod
     def call_service(self, **kwargs):
@@ -35,7 +36,7 @@ class MavrosService(ABC):
         if future.result() is not None:
             return future.result()
         else:
-            self.node.get_logger().error(f'{self.drone_name + self.TOPIC} service call failed')
+            self.logger.error(f'{self.drone_name + self.TOPIC} service call failed')
             return None
 
 
@@ -55,7 +56,7 @@ class ArmingClient(MavrosService):
         if response:
             action = "Arming" if arm else "Disarming"
             success = response.success
-            self.node.get_logger().info(f'{action}: {"SUCCESS" if success else "FAILED"}')
+            self.logger.info(f'{action}: {"SUCCESS" if success else "FAILED"}')
             return success
         return False
 
@@ -89,7 +90,7 @@ class TakeoffClient(MavrosService):
         response = self._execute_service_call(request)
         if response:
             success = response.success
-            self.node.get_logger().info(f'Takeoff to {altitude}m: {"SUCCESS" if success else "FAILED"}')
+            self.logger.info(f'Takeoff to {altitude}m: {"SUCCESS" if success else "FAILED"}')
             return success
         return False
 
@@ -118,7 +119,7 @@ class LandClient(MavrosService):
         response = self._execute_service_call(request)
         if response:
             success = response.success
-            self.node.get_logger().info(f'Landing: {"SUCCESS" if success else "FAILED"}')
+            self.logger.info(f'Landing: {"SUCCESS" if success else "FAILED"}')
             return success
         return False
 
@@ -143,7 +144,7 @@ class SetModeClient(MavrosService):
         response = self._execute_service_call(request)
         if response:
             success = response.mode_sent
-            self.node.get_logger().info(f'Set mode {custom_mode}: {"SUCCESS" if success else "FAILED"}')
+            self.logger.info(f'Set mode {custom_mode}: {"SUCCESS" if success else "FAILED"}')
             return success
         return False
 

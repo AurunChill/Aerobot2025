@@ -2,7 +2,7 @@ from rclpy.node import Node
 
 from aerobot_qr_search.sensors_mavros import \
     IMU_Sensor, Magnetometer, Barometer, GPS_Sensor, \
-    Lidar, Camera, CameraDown, DepthCamera, DepthCloud
+    Lidar, Camera, CameraDown, DepthCamera, DepthCloud, LocalPositionSensor
 from aerobot_qr_search.services_mavros import  \
     ArmingClient, LandClient, TakeoffClient, SetModeClient
 from aerobot_qr_search.setpoints import \
@@ -11,17 +11,17 @@ from aerobot_qr_search.setpoints import \
 
 
 class Drone:
-    TAKEOFF_WAIT = 5
-
     def __init__(self, drone_name: str, node: Node):
         self.drone_name = drone_name
         self.node = node
+        self.logger = node.get_logger()
         self.init_sensors()
         self.init_services()
         self.init_setpoints()
 
     def init_sensors(self):
         self.imu_sensor      = IMU_Sensor(drone_name=self.drone_name, node=self.node)
+        self.loc_pos_sensor  = LocalPositionSensor(drone_name=self.drone_name, node=self.node)
         self.magnetometer    = Magnetometer(drone_name=self.drone_name, node=self.node)
         self.barometer       = Barometer(drone_name=self.drone_name, node=self.node)
         self.gps_sensor      = GPS_Sensor(drone_name=self.drone_name, node=self.node)

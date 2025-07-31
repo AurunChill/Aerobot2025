@@ -1,3 +1,5 @@
+from threading import Timer
+
 import rclpy
 from rclpy.node import Node
 import cv2
@@ -9,14 +11,12 @@ from aerobot_qr_search.mission_controller import MissionController, MissionType
 class AerobotQrSearch(Node):
     def __init__(self, drone_name: str = 'uav1'):
         super().__init__('aerobot_qr_search')
-        MissionController(
-            drone=Drone(
-                drone_name=drone_name, 
-                node=self
-            )
-        ).start_mission(
-            mission_type=MissionType.TAKEOFF_FORWARD_RETURN
+        drone = Drone(
+            drone_name=drone_name, 
+            node=self
         )
+        controller = MissionController(drone=drone)
+        Timer(5.0, controller.start_mission, [MissionType.TAKEOFF_FORWARD_RETURN]).start()
 
 
 def main(args=None):
