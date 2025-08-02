@@ -45,16 +45,25 @@ class Lidar(MavrosSensor):
     
     def get_cartesian_points(self) -> list[tuple[float, float]]:
         """
-        Converts polar scan (range, angle) to Cartesian (x, y) coordinates
-        in the LiDAR frame.
+        Converts polar scan (range, angle) to Cartesian (x, y) coordinates in the LiDAR frame.
         """
-        points = []
-        for r, theta in zip(self.data.ranges, self.get_angles()):
-            if math.isfinite(r):
-                x = r * math.cos(theta)
-                y = r * math.sin(theta)
-                points.append((x, y))
-        return points
+        return [(r * math.cos(theta), r * math.sin(theta)) for r, theta in zip(self.get_ranges(), self.get_angles())]
+    
+    def convert_to_cartesian(self, scan: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        """Converts polar scan (range, angle) to Cartesian (x, y) coordinates"""
+        return [(r * math.cos(theta), r * math.sin(theta)) for r, theta in scan]
+    
+    def filter_by_degree(self, degree: int) -> list[tuple[float, float]]:
+        """Filters lidar scan by angle in degrees"""
+        result = []
+        cur_int_deg = None
+        data = list(zip(self.get_ranges(), self.get_angles()))
+        for range, angle in data:
+            int_deg = int(math.degrees(angle))
+            if int_deg % degree == 0 and int_deg != cur_int_deg:
+                result.append((range, angle))
+                cur_int_deg = int(angle)
+        return result
     
     def print_full_info(self):
         """Prints full lidar data"""
@@ -63,11 +72,16 @@ class Lidar(MavrosSensor):
         self.logger.info(str(self))
         self.logger.info('-' * 50)
 
-    def visualize(self, plot_type='cartesian'):
+    def visualize(self, plot_type='cartesian', angles: list[float] | None = None, ranges: list[float] | None = None):
         """
         Visualizes lidar data in real time
         plot_type: 'cartesian' or 'polar'
         """
+        if angles is None:
+            angles = self.get_angles()
+        if ranges is None:
+            ranges = self.get_ranges()
+
         if not hasattr(self, 'fig'):
             # Initialize plot on first call
             plt.ion()  # Enable interactive mode
@@ -79,8 +93,6 @@ class Lidar(MavrosSensor):
         # Clear previous data
         self.ax.clear()
         if self.plot_type == 'polar':
-            angles = self.get_angles()
-            ranges = self.get_ranges()
             # Filter out infinite values
             valid_data = [(a, r) for a, r in zip(angles, ranges) if math.isfinite(r)]
             if valid_data:
@@ -119,5 +131,11 @@ class Lidar(MavrosSensor):
     
     def subscribe_callback(self, data: LaserScan):
         self.data = data
-        # self.visualize()
+        filter_data = self.filter_by_degree(degree=2)
+        ranges, angles = zip(*filter_data)
+        print([round(range, 2) for range in ranges])
+        print([round(angle, 2) for angle in angles])
+        # coortenated_data = self.convert_to_cartesian(scan=filter_data)
+        # ranges, angles = zip(*coortenated_data)
+        # self.visualize(ranges=ranges, angles=angles)
         # self.print_full_info()
