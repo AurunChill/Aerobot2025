@@ -47,7 +47,7 @@ class MissionController:
         self.setpoint_timer = self.node.create_timer(0.05, self._setpoint_callback)
         self.logger.info("Generic MissionController initialized")
 
-    def start_mission(self, mission: Mission):
+    def start_mission(self, mission: Mission, use_cams: bool = True):
         """Start specified mission object"""
         if self.status == MissionStatus.ACTIVE:
             self.logger.warning("Mission already active!")
@@ -67,7 +67,8 @@ class MissionController:
         self.logger.info(f"Loaded {len(self.mission_waypoints)} waypoints for {mission.name}")
         
         # Mission-specific startup
-        self.start_cams()
+        if use_cams:
+            self.start_cams()
         mission.on_mission_start()
         
         # Start mission sequence
@@ -83,8 +84,10 @@ class MissionController:
 
     def stop_cams(self):
         """Stop camera visualization"""
-        self.drone.camera.stop_camera_visualization()
-        self.drone.camera_down.stop_camera_visualization()
+        if self.drone.camera.visualizing:
+            self.drone.camera.stop_visualization()
+        if self.drone.camera_down.visualizing:
+            self.drone.camera_down.stop_visualization()
     
     def stop_mission(self):
         """Stop current mission and hover"""

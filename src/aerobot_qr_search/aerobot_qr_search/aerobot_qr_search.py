@@ -6,8 +6,7 @@ import cv2
 
 from aerobot_qr_search.drone import Drone
 from aerobot_qr_search.mission_controller import MissionController
-from aerobot_qr_search.map_controller import MapController
-from aerobot_qr_search.missions import DebugMission, LidarMission
+from aerobot_qr_search.missions import DebugMission
 
 
 
@@ -18,16 +17,9 @@ class AerobotQrSearch(Node):
             drone_name=drone_name, 
             node=self
         )
-        map_controller = MapController(
-            lidar_sensor=drone.lidar,
-            position_sensor=drone.loc_pos_sensor,
-            imu_sensor=drone.imu_sensor,
-            logger=self.get_logger()
-        )
-        mission = LidarMission(map_controller=map_controller)
-        mission = DebugMission()
+        mission = DebugMission(drone=drone)
         controller = MissionController(drone=drone)
-        Timer(5.0, controller.start_mission, [mission]).start()
+        Timer(5.0, controller.start_mission, [mission, False]).start()
 
 
 def main(args=None):

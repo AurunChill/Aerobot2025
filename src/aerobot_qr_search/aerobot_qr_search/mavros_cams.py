@@ -36,7 +36,7 @@ def _global_gui_loop():
             time.sleep(0.01)
 
 
-class Camera(MavrosSensor):
+class CameraQR(MavrosSensor):
     TOPIC = '/camera'
     msg_type = Image
 
@@ -45,6 +45,9 @@ class Camera(MavrosSensor):
         self.bridge = CvBridge()
         self.thread = None
         self.visualizing = False
+        self.detector = ()
+        self.qr_detector = cv2.QRCodeDetector()
+        self.last_qr_data: tuple[str, list[list[int, int]]] = None
 
     def get_width(self) -> int:
         """Returns image width in pixels"""
@@ -74,14 +77,11 @@ class Camera(MavrosSensor):
         except Exception as e:
             self.logger.info(f"Error converting image: {e}")
             return None
-    
-    def _visualize(self, window_name: str, size: tuple):
-        """Visualizes camera feed in real time"""
-        cv_image = self.get_cv_image()
-        if cv_image is not None:
-            resized_image = cv2.resize(cv_image, size)
-            cv2.imshow(window_name, resized_image)
-            cv2.waitKey(1)  # Non-blocking wait
+        
+    def detect_qr(self, cv_image: np.ndarray) -> tuple[str, list[list[int, int]]]:
+        """Detects QR code in an image"""
+        data, points, _ = self.qr_detector.detectAndDecode(cv_image)
+        return data, points
 
     def start_camera_visualization(self, window_name: str = 'Camera Feed', size: tuple = (320, 240)):
         """Start camera visualization in separate thread"""
@@ -107,10 +107,24 @@ class Camera(MavrosSensor):
             try:
                 cv_image = self.get_cv_image()
                 if cv_image is not None:
+                    if self.last_qr_data is not None:
+                        data, points = self.last_qr_data
+                        # Draw QR code
+                        if data and points is not None:
+                            points = np.array(points, dtype=np.int32)
+                            cv2.polylines(cv_image, [points], True, (0, 255, 0), 3)
+                            # Find text position
+                            if len(points) > 0 and len(points[0]) > 0:
+                                text_pos = (points[0][0][0], points[0][0][1] - 10)
+                            else:
+                                text_pos = (10, 30)
+                            cv2.putText(cv_image, data, text_pos, 
+                                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
                     resized_image = cv2.resize(cv_image, size)
                     _image_queue.put((window_name, resized_image))
                 time.sleep(0.1)
             except Exception as e:
+                self.logger.error(f"Camera loop error: {e}")
                 time.sleep(0.1)
 
     def print_full_info(self):
@@ -125,18 +139,29 @@ class Camera(MavrosSensor):
         return f'Width: {self.get_width()}px\n' \
                f'Height: {self.get_height()}px\n' \
                f'Encoding: {self.get_encoding()}\n' \
-               f'Step: {self.get_step()} bytes'
+               f'Step: {self.get_step()} bytes\n' \
+               f'Last QR Val: {self.last_qr_data[0]}'
     
     def subscribe_callback(self, data: Image):
         self.data = data
+        image = self.get_cv_image()
+        qr_val, qr_points = self.detect_qr(image)
+        if qr_val:
+            self.last_qr_data = qr_val, qr_points
+            print('Front QR:', qr_val)
         # self.visualize()
         # self.print_full_info()
 
 
-class CameraDown(Camera):
+class CameraQRDown(CameraQR):
     TOPIC = '/camera_down'
     def subscribe_callback(self, data):
         self.data = data
+        image = self.get_cv_image()
+        qr_val, qr_points = self.detect_qr(image)
+        if qr_val:
+            self.last_qr_data = qr_val, qr_points
+            print('Down QR:', qr_val)
         # self.visualize(window_name='Camera Down Feed')
         # self.print_full_info()
 
@@ -212,10 +237,8 @@ class DepthCamera(MavrosSensor):
         while self.visualizing:
             try:
                 self._visualize()
-                time.sleep(0.03) 
             except Exception as e:
                 self.logger.debug(f"Depth camera visualization error: {e}")
-                time.sleep(0.03)
     
     def _visualize(self):
         """Visualizes depth camera data"""

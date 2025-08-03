@@ -1,10 +1,12 @@
+import math
+
 from rclpy.node import Node
 
 from aerobot_qr_search.mavros_sensors import \
     IMU_Sensor, Magnetometer, Barometer, GPS_Sensor, \
     LocalPositionSensor
 from aerobot_qr_search.mavros_lidar import Lidar
-from aerobot_qr_search.mavros_cams import Camera, CameraDown, DepthCamera, DepthCloud
+from aerobot_qr_search.mavros_cams import CameraQR, CameraQRDown, DepthCamera, DepthCloud
 from aerobot_qr_search.mavros_services import  \
     ArmingClient, LandClient, TakeoffClient, SetModeClient
 from aerobot_qr_search.mavros_setpoints import \
@@ -28,8 +30,8 @@ class Drone:
         self.barometer       = Barometer(drone_name=self.drone_name, node=self.node)
         self.gps_sensor      = GPS_Sensor(drone_name=self.drone_name, node=self.node)
         self.lidar           = Lidar(drone_name=self.drone_name, node=self.node)
-        self.camera          = Camera(drone_name=self.drone_name, node=self.node)
-        self.camera_down     = CameraDown(drone_name=self.drone_name, node=self.node)
+        self.camera          = CameraQR(drone_name=self.drone_name, node=self.node)
+        self.camera_down     = CameraQRDown(drone_name=self.drone_name, node=self.node)
         self.depth_camera    = DepthCamera(drone_name=self.drone_name, node=self.node)
         self.depth_cloud     = DepthCloud(drone_name=self.drone_name, node=self.node)
 
@@ -45,3 +47,18 @@ class Drone:
         self.attitude_sp     = AttitudeSetpoint(drone_name=self.drone_name, node=self.node)
         self.thrust_sp       = ThrustSetpoint(drone_name=self.drone_name, node=self.node)
         self.navigation_sp   = NavigationSetpoints(drone_name=self.drone_name, node=self.node)
+
+    def convert_local_to_global(self, local_points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        """Converts local position to global position"""
+        drone_yaw_deg = self.imu_sensor.get_yaw()
+        drone_position = self.loc_pos_sensor.get_local_position()
+        yaw_rad = math.radians(drone_yaw_deg)
+        cos_yaw = math.cos(yaw_rad)
+        sin_yaw = math.sin(yaw_rad)
+        global_points = []
+        for local_x, local_y in local_points:
+            global_x = drone_position.x + local_x * cos_yaw - local_y * sin_yaw
+            global_y = drone_position.y + local_x * sin_yaw + local_y * cos_yaw
+            global_points.append((global_x, global_y))
+        return global_points
+            
