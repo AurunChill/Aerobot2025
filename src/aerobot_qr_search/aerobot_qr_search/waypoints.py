@@ -22,6 +22,9 @@ class WayPoint:
             for a in wanted
         )
     
+    def __repr__(self):
+        return f"WayPoint(x={self.x}, y={self.y}, z={self.z}, relative_yaw_deg={self.relative_yaw_deg}, hold_time_seconds={self.hold_time_seconds})"
+    
 def path_to_waypoints(
         path: LineString, initial_yaw: float = 0.0, 
         waypoint_spacing: float = 0.5, scan_height: float = 1.5

@@ -12,6 +12,7 @@ from aerobot_qr_search.mavros_services import  \
 from aerobot_qr_search.mavros_setpoints import \
     PositionSetpoint, VelocitySetpoint, AttitudeSetpoint, \
     ThrustSetpoint, NavigationSetpoints
+from aerobot_qr_search.waypoints import WayPoint
 
 
 class Drone:
@@ -47,18 +48,22 @@ class Drone:
         self.attitude_sp     = AttitudeSetpoint(drone_name=self.drone_name, node=self.node)
         self.thrust_sp       = ThrustSetpoint(drone_name=self.drone_name, node=self.node)
         self.navigation_sp   = NavigationSetpoints(drone_name=self.drone_name, node=self.node)
-
-    def convert_local_to_global(self, local_points: list[tuple[float, float]]) -> list[tuple[float, float]]:
-        """Converts local position to global position"""
-        drone_yaw_deg = self.imu_sensor.get_yaw()
-        drone_position = self.loc_pos_sensor.get_local_position()
+    
+    def convert_waypoints_to_global(self, waypoints: list[WayPoint]) -> list[WayPoint]:
+        """Converts local waypoints to global waypoints"""
+        drone_yaw_deg = self.imu_sensor.get_yaw_ENU()
+        drone_position = self.loc_pos_sensor.get_position()
         yaw_rad = math.radians(drone_yaw_deg)
         cos_yaw = math.cos(yaw_rad)
         sin_yaw = math.sin(yaw_rad)
-        global_points = []
-        for local_x, local_y in local_points:
-            global_x = drone_position.x + local_x * cos_yaw - local_y * sin_yaw
-            global_y = drone_position.y + local_x * sin_yaw + local_y * cos_yaw
-            global_points.append((global_x, global_y))
-        return global_points
-            
+        global_waypoints = []
+        for waypoint in waypoints:
+            global_x = drone_position.x + waypoint.x * cos_yaw - waypoint.y * sin_yaw
+            global_y = drone_position.y + waypoint.x * sin_yaw + waypoint.y * cos_yaw
+            global_waypoint = WayPoint(
+                x=global_x, y=global_y, z=waypoint.z, 
+                relative_yaw_deg=waypoint.relative_yaw_deg, 
+                hold_time_seconds=waypoint.hold_time_seconds
+            )
+            global_waypoints.append(global_waypoint)
+        return global_waypoints

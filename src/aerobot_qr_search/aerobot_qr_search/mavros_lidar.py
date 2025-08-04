@@ -229,6 +229,76 @@ class Lidar(MavrosSensor):
         self.logger.info(str(self))
         self.logger.info('-' * 50)
 
+    def visualize_once(
+        self,
+        distances: list[float] | None = None,
+        angles: list[float] | None = None,
+        gaps: list[Gap] | None = None,
+        path: LineString | None = None,
+        waypoints: list[WayPoint] | None = None,
+    ):
+        """
+        Draws:
+          - LiDAR point cloud
+          - room polygon
+          - door gaps
+          - coverage path
+          - start/finish
+          - ALL waypoints (with labels)
+          - drone origin
+        """
+        if distances is None:
+            distances = self.get_ranges()
+        if angles is None:
+            angles = self.get_angles()
+        if gaps is None:
+            gaps = []
+        if path is None:
+            path = LineString()
+        if waypoints is None:
+            waypoints = []
+        # initialize figure once
+        if not hasattr(self, 'fig'):
+            self.fig, self.ax = plt.subplots(figsize=(8, 8))
+        self.ax.clear()
+        # 1) LiDAR point cloud
+        xs = [r * math.cos(a) for r, a in zip(distances, angles)]
+        ys = [r * math.sin(a) for r, a in zip(distances, angles)]
+        self.ax.scatter(xs, ys, c='lightgray', s=5, label='LiDAR scan')
+        # 2) Room polygon
+        room_poly = getattr(self, 'room_polygon', None)
+        if room_poly is not None and not room_poly.is_empty:
+            px, py = room_poly.exterior.xy
+            self.ax.fill(px, py, alpha=0.1, color='gray', label='Room polygon')
+            self.ax.plot(px, py, 'k-', linewidth=1)
+        # 3) Door gaps
+        for gap in gaps:
+            cx, cy = gap.center
+            self.ax.scatter(cx, cy, c='orange', s=100, marker='s',
+                            edgecolors='red', linewidths=1.5)
+        # 4) Coverage path
+        if path is not None and not path.is_empty:
+            path_x, path_y = path.xy
+            self.ax.plot(path_x, path_y, 'r-', linewidth=2, label='Coverage path')
+            self.ax.scatter(path_x[0], path_y[0], c='green', s=80, marker='o', label='Start')
+            self.ax.scatter(path_x[-1], path_y[-1], c='red', s=80, marker='x', label='Finish')
+        # 5) ALL waypoints
+        for idx, wp in enumerate(waypoints):
+            self.ax.scatter(wp.x, wp.y, c='lime', s=40, marker='.', label='_nolegend_')
+            self.ax.text(wp.x, wp.y, f'WP{idx}', fontsize=6,
+                         ha='right', va='bottom')
+        # 6) Drone origin
+        self.ax.scatter(0, 0, c='blue', s=120, marker='^', label='Drone')
+        # finalize
+        self.ax.set_aspect('equal', 'box')
+        self.ax.grid(alpha=0.3)
+        self.ax.set_xlabel('X (m)')
+        self.ax.set_ylabel('Y (m)')
+        self.ax.set_title('LiDAR Room Map & Coverage Path')
+        self.ax.legend(loc='upper right', fontsize=8)
+        plt.show()
+
+
     def visualize(
         self,
         distances: list[float] | None = None,

@@ -4,3 +4,6 @@ install/
 log/
 
 .venv/
+
+*.pyc
+__pycache__/

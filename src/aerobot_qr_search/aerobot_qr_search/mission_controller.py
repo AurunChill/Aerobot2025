@@ -4,7 +4,7 @@ import threading
 import math
 
 from aerobot_qr_search.drone import Drone
-from aerobot_qr_search.missions import Mission
+from aerobot_qr_search.missions.missions import Mission
 
 
 class MissionStatus:
@@ -60,7 +60,7 @@ class MissionController:
         self.cur_waypoint_counter = 0
 
         # Get initial yaw in NED system (from IMU)
-        self.initial_yaw = self.drone.imu_sensor.get_yaw()
+        self.initial_yaw = self.drone.imu_sensor.get_yaw_NED()
         self.logger.info(f"Initial yaw recorded: {self.initial_yaw:.1f}° (NED system)")
         
         # Mission-specific startup
@@ -230,7 +230,7 @@ class MissionController:
         All comparisons done in NED system
         """
         current_pos = self.drone.loc_pos_sensor.get_position()        
-        current_yaw_ned = self.drone.imu_sensor.get_yaw()
+        current_yaw_ned = self.drone.imu_sensor.get_yaw_NED()
         
         # Calculate absolute target yaw in NED system
         target_abs_yaw_ned = (self.initial_yaw + target_yaw_relative) % 360
@@ -253,7 +253,7 @@ class MissionController:
     
     def print_sensor_debug(self):
         """Print detailed sensor information"""
-        current_yaw_ned = self.drone.imu_sensor.get_yaw()
+        current_yaw_ned = self.drone.imu_sensor.get_yaw_NED()
         current_yaw_enu = self._ned_to_enu_yaw(current_yaw_ned)
         
         self.logger.info(f"Current yaw: {current_yaw_ned:.1f}° (NED), {current_yaw_enu:.1f}° (ENU)")

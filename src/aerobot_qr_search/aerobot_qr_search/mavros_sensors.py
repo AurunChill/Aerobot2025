@@ -129,9 +129,18 @@ class IMU_Sensor(MavrosSensor):
         w: float"""
         return self.data.orientation
     
-    def get_yaw(self) -> float:
+    def get_yaw_NED(self) -> float:
         """Returns yaw in degrees
         0° - north, 90° - east, 180° - south, 270° - west"""
+        yaw_deg = self.get_yaw_ENU()
+        # ENU to NED
+        # System	X axis	Y axis	Z axis	
+        # ENU	    East	North	Up	    0° → East, 90° → North	
+        # NED	    North	East	Down	0° → North, 90° → East
+        yaw_ned = (90 - yaw_deg) % 360
+        return yaw_ned
+    
+    def get_yaw_ENU(self) -> float:
         orientation = self.get_orientation()
         x, y, z, w = orientation.x, orientation.y, orientation.z, orientation.w
         t0 = +2.0 * (w * z + x * y)
@@ -140,12 +149,7 @@ class IMU_Sensor(MavrosSensor):
         yaw_deg = math.degrees(yaw_rad)
         if yaw_deg < 0:
             yaw_deg += 360
-        # ENU to NED
-        # System	X axis	Y axis	Z axis	
-        # ENU	    East	North	Up	    0° → East, 90° → North	
-        # NED	    North	East	Down	0° → North, 90° → East
-        yaw_ned = (90 - yaw_deg) % 360
-        return yaw_ned
+        return yaw_deg
 
     def subscribe_callback(self, data: Imu):
         """Callback function for IMU data subscription"""
@@ -169,7 +173,7 @@ class IMU_Sensor(MavrosSensor):
                f'Linear Acceleration: {linear_acceleration.x:.2f}, {linear_acceleration.y:.2f}, {linear_acceleration.z:.2f}\n' \
                f'Angular Velocity: {angular_velocity.x:.2f}, {angular_velocity.y:.2f}, {angular_velocity.z:.2f}\n' \
                f'Orientation: {orientation.x:.2f}, {orientation.y:.2f}, {orientation.z:.2f}, {orientation.w:.2f}\n' \
-               f'Quaternion cource: {self.get_yaw():.2f}°'
+               f'Quaternion cource: {self.get_yaw_NED():.2f}°'
 
 
 class Magnetometer(MavrosSensor):
