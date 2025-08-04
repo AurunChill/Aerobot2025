@@ -203,14 +203,23 @@ class Lidar(MavrosSensor):
             return rotate(path, angle, origin=safe_poly.centroid, use_radians=False)
         return LineString()
     
-    def get_room_data(self) -> tuple[list[float], list[float], list[Gap], Polygon, LineString, list[tuple[float, float]]]:
+    def get_room_data(self,
+            initial_yaw: float = 0.0,
+            waypoint_spacing: float = 0.5,
+            scan_height: float = 1.5
+        ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString, list[tuple[float, float]]]:
+        if np.isinf(self.get_ranges()).any():
+            return
         ranges, angles = self.get_shifted_to_min_data(self.get_ranges(), self.get_angles())
         if np.isinf(ranges).any():
             return
         gaps = self.find_gaps(ranges, angles)
         room_polygon = self.create_room_polygon(gaps, ranges, angles)
         path = self.boustrophedon_path(room_polygon, 0.8, 0.0, 0.75)
-        waypoints = path_to_waypoints(path, initial_yaw=0.0, waypoint_spacing=0.5, scan_height=1.5)
+        waypoints = path_to_waypoints(
+            path=path, initial_yaw=initial_yaw, 
+            waypoint_spacing=waypoint_spacing, scan_height=scan_height
+        )
         return ranges, angles, gaps, room_polygon, path, waypoints
     
     def print_full_info(self):
@@ -305,5 +314,7 @@ class Lidar(MavrosSensor):
     
     def subscribe_callback(self, data: LaserScan):
         self.data = data
-        ranges, angles, gaps, _, path, waypoints = self.get_room_data()
-        self.visualize(distances=ranges, angles=angles, gaps=gaps, path=path, waypoints=waypoints)
+        # room_data = self.get_room_data()
+        # if room_data:
+        #     ranges, angles, gaps, _, path, waypoints = room_data
+        #     self.visualize(distances=ranges, angles=angles, gaps=gaps, path=path, waypoints=waypoints)

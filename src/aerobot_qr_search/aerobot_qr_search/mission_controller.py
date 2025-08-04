@@ -1,3 +1,4 @@
+# mission_controller.py
 import time
 import threading
 import math
@@ -27,11 +28,10 @@ class MissionController:
         self.drone = drone
         self.node = drone.node
         self.logger = drone.logger
+        self.current_mission: Mission = None
         
         # Mission state
         self.status = MissionStatus.INACTIVE
-        self.current_mission = None
-        self.mission_waypoints = []
         self.cur_waypoint_counter = 0
         self.mission_start_time = None
         self.mission_thread = None
@@ -57,14 +57,11 @@ class MissionController:
         self.current_mission = mission
         mission.logger = self.logger  # Give mission access to logger
         self.status = MissionStatus.STARTING
+        self.cur_waypoint_counter = 0
 
         # Get initial yaw in NED system (from IMU)
         self.initial_yaw = self.drone.imu_sensor.get_yaw()
         self.logger.info(f"Initial yaw recorded: {self.initial_yaw:.1f}° (NED system)")
-        
-        # Load mission waypoints
-        self.mission_waypoints = mission.generate_waypoints()
-        self.logger.info(f"Loaded {len(self.mission_waypoints)} waypoints for {mission.name}")
         
         # Mission-specific startup
         if use_cams:
@@ -85,9 +82,9 @@ class MissionController:
     def stop_cams(self):
         """Stop camera visualization"""
         if self.drone.camera.visualizing:
-            self.drone.camera.stop_visualization()
+            self.drone.camera.stop_camera_visualization()
         if self.drone.camera_down.visualizing:
-            self.drone.camera_down.stop_visualization()
+            self.drone.camera_down.stop_camera_visualization()
     
     def stop_mission(self):
         """Stop current mission and hover"""
@@ -142,7 +139,6 @@ class MissionController:
         try:
             # Initialize mission
             self.logger.info("Starting setpoint stream...")
-            self.cur_waypoint_counter = 0
             self.mission_start_time = time.time()
             self.waypoint_reached_time = None
             time.sleep(2)
@@ -166,9 +162,9 @@ class MissionController:
             self.status = MissionStatus.ACTIVE
             self.logger.info("Mission started - using sensor feedback!")
             
-            # Wait for mission completion (sensor-based, not time-based)
+            # Wait for mission completion
             while (self.status == MissionStatus.ACTIVE and 
-                   self.cur_waypoint_counter < len(self.mission_waypoints)):
+                   self.cur_waypoint_counter < self.current_mission.get_waypoint_count()):
                 time.sleep(1)
             
             # Mission completed
@@ -195,58 +191,46 @@ class MissionController:
         """
         Execute current waypoint and check completion using sensor data
         """
-        # Check for dynamic waypoint addition
-        if not self.mission_waypoints or self.cur_waypoint_counter >= len(self.mission_waypoints):
-            if (self.current_mission and 
-                self.current_mission.can_add_dynamic_waypoints()):
-                next_waypoints = self.current_mission.get_next_waypoints()
-                if next_waypoints:
-                    self.logger.info(f"Adding {len(next_waypoints)} dynamic waypoints")
-                    self.mission_waypoints.extend(next_waypoints)
-                else:
-                    self.logger.info("No more dynamic waypoints available")
+        if not self.current_mission:
             return
-        
+        waypoints = self.current_mission.waypoints
+        # Check if current waypoint is out of range
+        if self.cur_waypoint_counter >= self.current_mission.get_waypoint_count():
+            return
         # Execute current waypoint
-        tx, ty, tz, tyaw, hold_time = self.mission_waypoints[self.cur_waypoint_counter]
-        
-        # Calculate target absolute yaw in NED system (relative to initial position)
-        target_absolute_yaw_ned = (self.initial_yaw + tyaw) % 360
-        
-        # COORDINATE SYSTEM CONVERSION: Convert from NED to ENU for publish_setpoint
+        wp = waypoints[self.cur_waypoint_counter]
+        # Calculate target absolute yaw in NED system
+        target_absolute_yaw_ned = (self.initial_yaw + wp.relative_yaw_deg) % 360
+        # Convert from NED to ENU for publish_setpoint
         target_absolute_yaw_enu = self._ned_to_enu_yaw(target_absolute_yaw_ned)
         yaw_rad = math.radians(target_absolute_yaw_enu)
-        
-        # Send setpoint with converted yaw
-        self.drone.position_sp.publish_setpoint(x=tx, y=ty, z=tz, yaw=yaw_rad)
-        
+        # Send setpoint
+        self.drone.position_sp.publish_setpoint(x=wp.x, y=wp.y, z=wp.z, yaw=yaw_rad)
         # Check waypoint completion
-        if self._is_waypoint_reached(tx, ty, tz, tyaw):
+        if self._is_waypoint_reached(wp.x, wp.y, wp.z, wp.relative_yaw_deg):
             if self.waypoint_reached_time is None:
                 self.waypoint_reached_time = time.time()
                 self.logger.info(f"✓ Waypoint {self.cur_waypoint_counter+1} REACHED! "
-                                 f"Target: ({tx}, {ty}, {tz}) yaw={tyaw}° "
-                                 f"Holding for {hold_time}s...")
-                
+                                f"Target: ({wp.x:.2f}, {wp.y:.2f}, {wp.z:.2f}) "
+                                f"yaw={wp.relative_yaw_deg:.1f}° "
+                                f"Holding for {wp.hold_time_seconds}s...")
                 # Mission-specific waypoint reached logic
-                if self.current_mission:
-                    self.current_mission.on_waypoint_reached(self.cur_waypoint_counter)
-            
+                self.current_mission.on_waypoint_reached(self.cur_waypoint_counter)
             # Wait for hold time
-            if hold_time <= 0 or (time.time() - self.waypoint_reached_time >= hold_time):
+            if wp.hold_time_seconds <= 0 or (time.time() - self.waypoint_reached_time >= wp.hold_time_seconds):
                 self.cur_waypoint_counter += 1
                 self.waypoint_reached_time = None
-                if self.cur_waypoint_counter < len(self.mission_waypoints):
+                if self.cur_waypoint_counter < len(waypoints):
                     self.logger.info(f"Moving to waypoint {self.cur_waypoint_counter + 1}")
     
     def _is_waypoint_reached(self, target_x: float, target_y: float, 
                            target_z: float, target_yaw_relative: float) -> bool:
         """
         Check if waypoint is reached using REAL SENSOR DATA
-        All comparisons done in NED system (same as IMU output)
+        All comparisons done in NED system
         """
         current_pos = self.drone.loc_pos_sensor.get_position()        
-        current_yaw_ned = self.drone.imu_sensor.get_yaw()  # Already in NED system
+        current_yaw_ned = self.drone.imu_sensor.get_yaw()
         
         # Calculate absolute target yaw in NED system
         target_abs_yaw_ned = (self.initial_yaw + target_yaw_relative) % 360
@@ -256,7 +240,7 @@ class MissionController:
                               (current_pos.y - target_y)**2 + 
                               (current_pos.z - target_z)**2)
 
-        # Calculate yaw error in NED system (handle 360° wrap-around)
+        # Calculate yaw error
         yaw_error = abs(current_yaw_ned - target_abs_yaw_ned)
         if yaw_error > 180:
             yaw_error = 360 - yaw_error

@@ -1,8 +1,9 @@
+# missions.py
 from abc import ABC, abstractmethod
 from typing import Optional
 
-from aerobot_qr_search.waypoints import WayPoint
 from aerobot_qr_search.drone import Drone
+from aerobot_qr_search.waypoints import WayPoint
 
 
 class Mission(ABC):
@@ -14,15 +15,28 @@ class Mission(ABC):
     def __init__(self, name: str, drone: Drone):
         self.name = name
         self.drone = drone
+        self.waypoints: list[WayPoint] = []
         self.logger = None  # Will be set by MissionController
     
-    @abstractmethod
-    def generate_waypoints(self) -> list[tuple[float, float, float, float, float]]:
-        """
-        Generate waypoints for this mission
-        Returns: list of (x, y, z, relative_yaw_deg, hold_time_seconds)
-        """
-        pass
+    def add_waypoint(self, waypoint: WayPoint):
+        """Add single waypoint to mission"""
+        self.waypoints.append(waypoint)
+        if self.logger:
+            self.logger.info(f"Added waypoint: x={waypoint.x:.2f}, y={waypoint.y:.2f}, z={waypoint.z:.2f}")
+    
+    def add_waypoints(self, waypoints: list[WayPoint]):
+        """Add multiple waypoints to mission"""
+        self.waypoints.extend(waypoints)
+        if self.logger:
+            self.logger.info(f"Added {len(waypoints)} waypoints")
+    
+    def clear_waypoints(self):
+        """Clear all waypoints"""
+        self.waypoints.clear()
+    
+    def get_waypoint_count(self) -> int:
+        """Get current number of waypoints"""
+        return len(self.waypoints)
     
     @abstractmethod
     def on_mission_start(self):
@@ -44,14 +58,6 @@ class Mission(ABC):
         """Called when mission completes - cleanup mission-specific resources"""
         pass
     
-    def can_add_dynamic_waypoints(self) -> bool:
-        """Override if mission can add waypoints dynamically"""
-        return False
-    
-    def get_next_waypoints(self) -> Optional[list[tuple[float, float, float, float, float]]]:
-        """Override if mission needs to add waypoints dynamically"""
-        return None
-
 
 class DebugMission(Mission):
     """
@@ -60,24 +66,20 @@ class DebugMission(Mission):
     
     def __init__(self, drone: Drone):
         super().__init__(name="Debug Test Mission", drone=drone)
-    
-    def generate_waypoints(self) -> list[tuple[float, float, float, float, float]]:
-        """Generate simple debug waypoints"""
-        return [
-            # (x, y, z, relative_yaw_deg, hold_time_seconds)
-            (7.0, -1.0, 1.7, 0.0, 12.0),      # Takeoff
-            (1.0, 0.0, 1.7, 0.0, 300.0),      # Climb to 10m - hold 3s
-            # (2.0, 0.0, 10.0, 90.0, 5.0),     # Move east, turn right - hold 5s
-            # (0.0, 2.0, 10.0, 180.0, 5.0),    # Move north, turn around - hold 5s
-            # (-2.0, 0.0, 10.0, 270.0, 5.0),   # Move west, turn left - hold 5s
-            # (0.0, 0.0, 10.0, 0.0, 3.0),      # Return center, face north - hold 3s
-            # (0.0, 0.0, 0.0, 0.0, 0.0),      # Landing
-        ]
+        self.dynamic_waypoints_added = False
     
     def on_mission_start(self):
         """Setup for debug mission"""
         if self.logger:
             self.logger.info("Debug mission started - testing cameras and basic flight")
+        self.waypoints = [
+            WayPoint(x=0.0, y=0.0, z=2.0, relative_yaw_deg=0.0, hold_time_seconds=3.0),    # Takeoff
+            WayPoint(x=2.0, y=0.0, z=2.0, relative_yaw_deg=90.0, hold_time_seconds=2.0),   # Move east, turn right
+            WayPoint(x=2.0, y=2.0, z=2.0, relative_yaw_deg=90.0, hold_time_seconds=2.0),   # Move north
+            WayPoint(x=0.0, y=2.0, z=2.0, relative_yaw_deg=90.0, hold_time_seconds=2.0),   # Move west
+            WayPoint(x=0.0, y=0.0, z=2.0, relative_yaw_deg=90.0, hold_time_seconds=2.0),   # Move south
+            WayPoint(x=0.0, y=0.0, z=0.1, relative_yaw_deg=0.0, hold_time_seconds=3.0),    # Land
+        ]
         
     def on_setpoint_callback(self):
         """Simple debug logging"""
@@ -91,4 +93,5 @@ class DebugMission(Mission):
     def on_mission_complete(self):
         """Cleanup for debug mission"""
         if self.logger:
-            self.logger.info("Debug mission completed - cameras stopped")
+            self.logger.info("Debug mission completed")
+            self.drone.land_client.land()

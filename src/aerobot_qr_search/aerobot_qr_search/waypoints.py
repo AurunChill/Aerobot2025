@@ -12,7 +12,16 @@ class WayPoint:
     relative_yaw_deg: float
     hold_time_seconds: float
 
-
+    def in_range(self, other: "WayPoint", radius: float, axes: str = "xyz") -> bool:
+        """Check if another waypoint is in range of this waypoint"""
+        wanted = set(axes)
+        if not wanted <= {"x", "y", "z"}:
+            return False
+        return all(
+            abs(getattr(self, a) - getattr(other, a)) <= radius
+            for a in wanted
+        )
+    
 def path_to_waypoints(
         path: LineString, initial_yaw: float = 0.0, 
         waypoint_spacing: float = 0.5, scan_height: float = 1.5

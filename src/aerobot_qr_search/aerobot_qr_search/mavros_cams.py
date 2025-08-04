@@ -144,11 +144,6 @@ class CameraQR(MavrosSensor):
     
     def subscribe_callback(self, data: Image):
         self.data = data
-        image = self.get_cv_image()
-        qr_val, qr_points = self.detect_qr(image)
-        if qr_val:
-            self.last_qr_data = qr_val, qr_points
-            print('Front QR:', qr_val)
         # self.visualize()
         # self.print_full_info()
 
@@ -157,11 +152,6 @@ class CameraQRDown(CameraQR):
     TOPIC = '/camera_down'
     def subscribe_callback(self, data):
         self.data = data
-        image = self.get_cv_image()
-        qr_val, qr_points = self.detect_qr(image)
-        if qr_val:
-            self.last_qr_data = qr_val, qr_points
-            print('Down QR:', qr_val)
         # self.visualize(window_name='Camera Down Feed')
         # self.print_full_info()
 
