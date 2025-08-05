@@ -12,6 +12,13 @@ from aerobot_qr_search.mavros_sensors import MavrosSensor
 from aerobot_qr_search.waypoints import WayPoint, path_to_waypoints
 
 
+import math
+import matplotlib.pyplot as plt
+import numpy as np
+from dataclasses import dataclass
+from typing import Tuple, List, Optional
+
+
 @dataclass
 class Gap:
     x1: float
@@ -20,10 +27,108 @@ class Gap:
     y2: float
     start_idx: int
     end_idx: int
+    
     @property
-    def width(self): return math.sqrt((self.x2 - self.x1)**2 + (self.y2 - self.y1)**2)
+    def width(self): 
+        return math.sqrt((self.x2 - self.x1)**2 + (self.y2 - self.y1)**2)
+    
     @property
-    def center(self): return ((self.x1 + self.x2) / 2, (self.y1 + self.y2) / 2)
+    def center(self): 
+        return ((self.x1 + self.x2) / 2, (self.y1 + self.y2) / 2)
+    
+    def find_approach_points(self, dist_from_center: float) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+        """
+        Finds two points to approach the gap using circle intersection.
+        
+        Args:
+            dist_from_center: desired distance from the gap center to approach points
+        
+        Returns:
+            Tuple of two points (x, y) for approaching the gap
+        
+        Raises:
+            ValueError: if the circles do not intersect or dist_from_center is too small
+        """
+        # Coordinates of the gap start and end
+        x1, y1 = self.x1, self.y1
+        x2, y2 = self.x2, self.y2
+        
+        # Gap center
+        center_x, center_y = self.center
+        
+        # Gap width (distance between points)
+        width = self.width
+        
+        # Radius of the circles
+        radius = width
+        
+        # Distance between the circle centers (equal to the width)
+        d = width
+        
+        # Check if the circles intersect
+        if d > 2 * radius:
+            raise ValueError(f"The circles do not intersect: distance {d:.2f} > diameter {2*radius:.2f}")
+        
+        if d == 0:
+            raise ValueError("The start and end points of the gap are the same")
+        
+        # Find the intersection points of the two circles
+        # Algorithm: https://mathworld.wolfram.com/Circle-CircleIntersection.html
+        
+        # a - distance from the first circle center to the intersection line
+        a = d / 2.0  # Since the radii are the same
+        
+        # h - distance from the line between the centers to the intersection points
+        h_squared = radius**2 - a**2
+        
+        if h_squared < 0:
+            raise ValueError(f"The circles do not intersect: h² = {h_squared:.2f} < 0")
+        
+        h = math.sqrt(h_squared)
+        
+        # Point on the line between the circle centers
+        p2_x = x1 + a * (x2 - x1) / d
+        p2_y = y1 + a * (y2 - y1) / d
+        
+        # Perpendicular vector
+        perp_x = -(y2 - y1) / d
+        perp_y = (x2 - x1) / d
+        
+        # Two intersection points
+        intersection1_x = p2_x + h * perp_x
+        intersection1_y = p2_y + h * perp_y
+        
+        intersection2_x = p2_x - h * perp_x
+        intersection2_y = p2_y - h * perp_y
+        
+        # Now correct the distance from the gap center
+        def adjust_point_distance(point_x: float, point_y: float) -> Tuple[float, float]:
+            """Corrects the distance of the point from the gap center"""
+            # Vector from the gap center to the point
+            vec_x = point_x - center_x
+            vec_y = point_y - center_y
+            
+            # Vector length
+            vec_length = math.sqrt(vec_x**2 + vec_y**2)
+            
+            if vec_length == 0:
+                raise ValueError("The intersection point is the same as the gap center")
+            
+            # Normalized vector
+            norm_x = vec_x / vec_length
+            norm_y = vec_y / vec_length
+            
+            # New point at the desired distance
+            new_x = center_x + norm_x * dist_from_center
+            new_y = center_y + norm_y * dist_from_center
+            
+            return (new_x, new_y)
+        
+        # Correct both points
+        point1 = adjust_point_distance(intersection1_x, intersection1_y)
+        point2 = adjust_point_distance(intersection2_x, intersection2_y)
+        
+        return point1, point2
 
 
 class Lidar(MavrosSensor):
@@ -219,7 +324,7 @@ class Lidar(MavrosSensor):
         room_polygon = self.create_room_polygon(gaps, ranges, angles)
         path = self.boustrophedon_path(room_polygon, 0.8, 0.0, safety_margin=distance_from_wall)
         waypoints = path_to_waypoints(
-            path=path, initial_yaw=initial_yaw, 
+            path=path,
             waypoint_spacing=waypoint_spacing, scan_height=scan_height,
             hold_time_seconds=hold_time_seconds
         )

@@ -21,7 +21,7 @@ class QRMission(Mission):
     """
     QR code mission for room exploration
     """
-    FLIGHT_Z = 1.75
+    FLIGHT_Z = 2
 
     def __init__(self, drone: Drone):
         super().__init__(name="QR Code Mission", drone=drone)
@@ -36,17 +36,14 @@ class QRMission(Mission):
         # Store scan position and orientation for converting local gaps to global
         self.scan_position = None
         self.scan_yaw_enu = None
-        
-        # Store global gap positions
-        self.global_gap_positions = []
+
+        self.current_gap_approach_points = None  # (point1, point2) 
+        self.current_approach_point_idx = 0  # 0 для первой точки, 1 для второй
+        self.gap_approach_distance = 2 # расстояние подлета к проему
         
         # QR detection control
         self.qr_detection_start_time = None
         self.qr_detection_timeout = 5.0  # seconds to wait for QR detection at gap
-        
-        # Mission control
-        self.room_scan_count = 0
-        self.max_room_scans = 3  # Maximum number of room scans before landing
 
     def on_mission_start(self):
         """Initialize mission with takeoff waypoints"""
@@ -69,12 +66,6 @@ class QRMission(Mission):
                 self._process_on_qr_floor_search(wp_idx=waypoint_index)
         self.logger.info(f"Status: {self.status.name}")
 
-    def _clear_qr_data(self):
-        """Clear QR data from both cameras"""
-        self.drone.camera.clear_qr_data()
-        self.drone.camera_down.clear_qr_data()
-        self.logger.info("Cleared QR data from cameras")
-
     def _process_on_starting(self):
         """Process startup - record initial yaw and transition to room scan"""
         self.initial_yaw = self.drone.imu_sensor.get_yaw_NED()
@@ -84,15 +75,6 @@ class QRMission(Mission):
 
     def _process_on_room_scan(self):
         """Scan room, detect gaps, and start floor search pattern"""
-        self.room_scan_count += 1
-        
-        # Check if we've done too many room scans
-        if self.room_scan_count > self.max_room_scans:
-            self.logger.warning(f"Maximum room scans ({self.max_room_scans}) reached. Landing.")
-            self.add_waypoint(self._get_land_waypoint())
-            self.status = QRMissionStatus.LAND
-            return
-        
         # Store current position and orientation for coordinate conversion
         self.scan_position = self.drone.loc_pos_sensor.get_position()
         self.scan_yaw_enu = self.drone.imu_sensor.get_yaw_ENU()
@@ -107,27 +89,22 @@ class QRMission(Mission):
         
         if room_scan:
             distances, angles, gaps, _, path, waypoints = room_scan
-            
             # Visualize room scan
             thread = Thread(target=self.drone.lidar.visualize_once, 
                           args=(distances, angles, gaps, path, waypoints))
             thread.start()
-            
-            self.logger.info(f'Room Scan #{self.room_scan_count} Finished. Gaps found: {len(gaps)}')
-            
-            # Store gaps and convert their positions to global coordinates
-            self.room_gaps = gaps
-            self.global_gap_positions = []
-            
-            # Convert each gap's local position to global coordinates
+            # Store gaps and t their positions to global coordinates
+            self.room_gaps = []
             for gap in gaps:
-                local_x, local_y = gap.center
-                # Convert using ENU frame (x=east, y=north)
-                global_x, global_y = self._local_to_global_at_scan(local_x, local_y)
-                self.global_gap_positions.append((global_x, global_y))
-                self.logger.info(f"Gap: local({local_x:.2f}, {local_y:.2f}) -> global({global_x:.2f}, {global_y:.2f})")
-            
-            # Convert waypoints to global and add them
+                # Convert to global
+                global_x1, global_y1 = self._local_to_global_at_scan(gap.x1, gap.y1)
+                global_x2, global_y2 = self._local_to_global_at_scan(gap.x2, gap.y2) 
+                global_gap = Gap(
+                    x1=global_x1, y1=global_y1,
+                    x2=global_x2, y2=global_y2,
+                    start_idx=gap.start_idx, end_idx=gap.end_idx
+                )
+                self.room_gaps.append(global_gap)
             global_waypoints = self.drone.convert_waypoints_to_global(waypoints=waypoints)
             self.add_waypoints(global_waypoints)
             self.status = QRMissionStatus.QR_FLOOR_SEARCH
@@ -135,19 +112,6 @@ class QRMission(Mission):
             self.logger.warning("Room scan failed. Landing.")
             self.add_waypoint(self._get_land_waypoint())
             self.status = QRMissionStatus.LAND
-
-    def _local_to_global_at_scan(self, local_x: float, local_y: float) -> tuple[float, float]:
-        """Convert local coordinates from scan position to global coordinates"""
-        # Use the scan position and orientation
-        yaw_rad = math.radians(self.scan_yaw_enu)
-        cos_yaw = math.cos(yaw_rad)
-        sin_yaw = math.sin(yaw_rad)
-        
-        # Convert local to global using scan position
-        global_x = self.scan_position.x + local_x * cos_yaw - local_y * sin_yaw
-        global_y = self.scan_position.y + local_x * sin_yaw + local_y * cos_yaw
-        
-        return global_x, global_y
 
     def _process_on_qr_floor_search(self, wp_idx: int):
         """Search for QR code on floor during zigzag pattern"""
@@ -171,154 +135,23 @@ class QRMission(Mission):
             if qr_value != '' and self.qr_bottom_value != qr_value:
                 self.qr_bottom_value = qr_value
                 self.qr_path.append(qr_value)
-                
                 # Clear remaining waypoints
                 self.waypoints = self.waypoints[:wp_idx + 1]
-                
                 # Clear QR data and start checking gaps
-                self._clear_qr_data()
                 self.gap_idx = 0
                 self._add_gap_waypoints(self.gap_idx)
                 self.status = QRMissionStatus.MOVE_TO_GAP
                 self.logger.info(f'Floor QR detected: {qr_value}. Moving to gaps.')
 
-    def _add_gap_waypoints(self, gap_index: int):
-        """Add waypoints to approach gap - first turn, then move, then wait"""
-        if gap_index >= len(self.global_gap_positions):
-            self.logger.error(f"Gap index {gap_index} out of range")
-            return
-            
-        # Get global position of gap
-        gap_global_x, gap_global_y = self.global_gap_positions[gap_index]
-        
-        # Current drone position
-        current_pos = self.drone.loc_pos_sensor.get_position()
-        
-        # Vector from drone to gap
-        dx = gap_global_x - current_pos.x
-        dy = gap_global_y - current_pos.y
-        distance = math.sqrt(dx*dx + dy*dy)
-        
-        # Calculate target yaw to face the gap
-        target_yaw_enu = math.degrees(math.atan2(dy, dx))
-        current_yaw_enu = self.drone.imu_sensor.get_yaw_ENU()
-        relative_yaw = target_yaw_enu - current_yaw_enu
-        
-        # Normalize to [-180, 180]
-        relative_yaw = (relative_yaw + 180) % 360 - 180
-        
-        # Step 1: Turn towards gap (stay in place)
-        turn_waypoint = WayPoint(
-            x=current_pos.x,
-            y=current_pos.y,
-            z=self.FLIGHT_Z,
-            relative_yaw_deg=relative_yaw,
-            hold_time_seconds=2.0  # Wait for turn to complete
-        )
-        self.add_waypoint(turn_waypoint)
-        
-        # Step 2: Move towards gap (approach distance improved)
-        approach_distance = 1.8  # Closer approach to door
-        if distance > approach_distance:
-            approach_ratio = (distance - approach_distance) / distance
-            waypoint_x = current_pos.x + dx * approach_ratio
-            waypoint_y = current_pos.y + dy * approach_ratio
-        else:
-            # If already close, move even closer
-            waypoint_x = gap_global_x - dx / distance * 0.5  # 0.5m from gap center
-            waypoint_y = gap_global_y - dy / distance * 0.5
-        
-        move_waypoint = WayPoint(
-            x=waypoint_x,
-            y=waypoint_y,
-            z=self.FLIGHT_Z,
-            relative_yaw_deg=0.0,  # No additional turn needed
-            hold_time_seconds=1.0  # Brief pause after movement
-        )
-        self.add_waypoint(move_waypoint)
-        
-        # Step 3: Wait and scan for QR code
-        scan_waypoint = WayPoint(
-            x=waypoint_x,
-            y=waypoint_y,
-            z=self.FLIGHT_Z,
-            relative_yaw_deg=0.0,
-            hold_time_seconds=4.0  # Extended time to scan QR
-        )
-        self.add_waypoint(scan_waypoint)
-        
-        self.logger.info(f"Gap {gap_index}: Turn {relative_yaw:.1f}°, move to ({waypoint_x:.2f}, {waypoint_y:.2f}), then scan")
 
     def _process_on_move_to_gap(self, wp_idx: int):
-        """Check gap QR codes and navigate through matching gap"""
-        # Get current waypoint
-        current_wp = self.waypoints[wp_idx] if wp_idx < len(self.waypoints) else None
-        if current_wp is None:
-            return
-            
-        # Skip turn and move waypoints - only check QR during scan waypoint
-        if current_wp.hold_time_seconds < 3.0:  # Scan waypoint has 4.0s hold time
-            return
-        
-        # Start QR detection timing if not started
-        if self.qr_detection_start_time is None:
-            self.qr_detection_start_time = time.time()
-            self.logger.info(f"Starting QR detection at gap {self.gap_idx}")
-        
-        # Check front camera for QR code (only if data is fresh)
-        qr_detected = False
-        front_value = None
-        
-        if self.drone.camera.is_qr_data_fresh():
-            fresh_qr_data = self.drone.camera.get_fresh_qr_data()
-            if fresh_qr_data is not None:
-                front_value = fresh_qr_data[0]
-                if front_value != '':
-                    qr_detected = True
-                    self.logger.info(f'Gap QR detected: {front_value} (looking for {self.qr_bottom_value})')
-        
-        # Check if we've been trying to detect QR for too long
-        detection_time = time.time() - self.qr_detection_start_time
-        
-        if qr_detected and front_value == self.qr_bottom_value:
-            # Found matching gap - navigate through it
-            self.logger.info('QR codes match! Navigating through gap.')
-            self.waypoints = self.waypoints[:wp_idx + 1]
-            
-            # Sequence: lower altitude, move forward, raise altitude, wait
-            self.add_waypoint(self._create_altitude_waypoint(self.FLIGHT_Z - 0.5, hold_time_seconds=2.0))
-            self.add_waypoint(self._create_forward_waypoint(distance=12.0, hold_time_seconds=2.0))
-            self.add_waypoint(self._create_altitude_waypoint(self.FLIGHT_Z, hold_time_seconds=3.0))
-            self.status = QRMissionStatus.ROOM_SCAN
-            self.qr_detection_start_time = None
-            
-        elif qr_detected and front_value != self.qr_bottom_value:
-            # QR doesn't match - try next gap immediately
-            self.logger.info(f'QR mismatch: found {front_value}, need {self.qr_bottom_value}. Trying next gap.')
-            self._try_next_gap(wp_idx)
-            
-        elif detection_time > self.qr_detection_timeout:
-            # Timeout - try next gap
-            self.logger.info(f'QR detection timeout ({self.qr_detection_timeout}s). Trying next gap.')
-            self._try_next_gap(wp_idx)
-
-    def _try_next_gap(self, wp_idx: int):
-        """Try the next gap or land if no more gaps"""
-        self.gap_idx += 1
-        self.qr_detection_start_time = None
-        
         if self.gap_idx >= len(self.room_gaps):
-            # No matching gap found - land
-            self.logger.warning('No matching gap found. Landing.')
-            self.waypoints = self.waypoints[:wp_idx + 1]
+            self.logger.warning("Reached end of gaps. Landing.")
             self.add_waypoint(self._get_land_waypoint())
             self.status = QRMissionStatus.LAND
-        else:
-            # Move to next gap
-            self.logger.info(f'Trying next gap (index {self.gap_idx})')
-            self.waypoints = self.waypoints[:wp_idx + 1]
-            self._clear_qr_data()  # Clear old QR data
-            self._add_gap_waypoints(self.gap_idx)
+        self.gap_idx += 1
+        self._add_gap_waypoints(self.gap_idx)
+
 
     def on_mission_complete(self):
         """Called when mission completes"""
@@ -359,3 +192,48 @@ class QRMission(Mission):
             relative_yaw_deg=0.0,
             hold_time_seconds=hold_time_seconds
         )
+    
+
+    def _add_gap_waypoints(self, gap_index: int):
+            """Add waypoints to approach gap using intersection points"""
+            if gap_index >= len(self.room_gaps):
+                self.logger.error(f"Gap index {gap_index} out of range")
+                return
+            gap = self.room_gaps[gap_index] 
+            point1, point2 = gap.find_approach_points(self.gap_approach_distance)
+            self.current_gap_approach_points = (point1, point2)
+            
+            current_pos = self.drone.loc_pos_sensor.get_position()
+            dist1 = math.sqrt((point1[0] - current_pos.x)**2 + (point1[1] - current_pos.y)**2)
+            dist2 = math.sqrt((point2[0] - current_pos.x)**2 + (point2[1] - current_pos.y)**2)
+            
+            if dist1 <= dist2:
+                target_point = point1
+                self.current_approach_point_idx = 0
+            else:
+                target_point = point2  
+                self.current_approach_point_idx = 1
+            
+            approach_waypoint = WayPoint(
+                x=target_point[0],
+                y=target_point[1], 
+                z=self.FLIGHT_Z,
+                relative_yaw_deg=0.0,
+                hold_time_seconds=4.0
+            )
+            self.add_waypoint(approach_waypoint)
+            
+            self.logger.info(f"Gap {gap_index}: Flying to approach point ({target_point[0]:.2f}, {target_point[1]:.2f})")
+
+    def _local_to_global_at_scan(self, local_x: float, local_y: float) -> tuple[float, float]:
+        """Convert local coordinates from scan position to global coordinates"""
+        # Use the scan position and orientation
+        yaw_rad = math.radians(self.scan_yaw_enu)
+        cos_yaw = math.cos(yaw_rad)
+        sin_yaw = math.sin(yaw_rad)
+        
+        # Convert local to global using scan position
+        global_x = self.scan_position.x + local_x * cos_yaw - local_y * sin_yaw
+        global_y = self.scan_position.y + local_x * sin_yaw + local_y * cos_yaw
+        
+        return global_x, global_y

@@ -26,7 +26,7 @@ class WayPoint:
         return f"WayPoint(x={self.x}, y={self.y}, z={self.z}, relative_yaw_deg={self.relative_yaw_deg}, hold_time_seconds={self.hold_time_seconds})"
     
 def path_to_waypoints(
-        path: LineString, initial_yaw: float = 0.0, 
+        path: LineString, 
         waypoint_spacing: float = 0.5, scan_height: float = 1.5,
         hold_time_seconds: float = 1
     ) -> list[WayPoint]:
@@ -35,7 +35,6 @@ def path_to_waypoints(
         return []
     coords = list(path.coords)
     waypoints = []
-    current_yaw = initial_yaw
     # Filter out points that are too close
     filtered = [coords[0]]
     for coord in coords[1:]:
@@ -43,20 +42,6 @@ def path_to_waypoints(
         if dist >= waypoint_spacing:
             filtered.append(coord)
     # Create waypoints
-    for i, (x, y) in enumerate(filtered):
-        if i < len(filtered) - 1:
-            # Calculate direction to next point
-            dx = filtered[i+1][0] - x
-            dy = filtered[i+1][1] - y
-            target_yaw = math.degrees(math.atan2(dy, dx))
-            
-            # Relative yaw
-            relative_yaw = target_yaw - current_yaw
-            while relative_yaw > 180: relative_yaw -= 360
-            while relative_yaw < -180: relative_yaw += 360
-            
-            current_yaw = target_yaw
-        else:
-            relative_yaw = 0.0
-        waypoints.append(WayPoint(x, y, scan_height, relative_yaw, hold_time_seconds))
+    for (x, y) in filtered:
+        waypoints.append(WayPoint(x, y, scan_height, 0.0, hold_time_seconds))
     return waypoints

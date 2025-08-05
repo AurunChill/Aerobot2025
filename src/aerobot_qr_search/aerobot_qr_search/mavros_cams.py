@@ -48,8 +48,6 @@ class CameraQR(MavrosSensor):
         self.detector = ()
         self.qr_detector = cv2.QRCodeDetector()
         self.last_qr_data: tuple[str, list[list[int, int]]] = None
-        self.last_qr_time = 0.0  # Timestamp of last QR detection
-        self.qr_data_timeout = 3.0  # QR data expires after 3 seconds
 
     def get_width(self) -> int:
         """Returns image width in pixels"""
@@ -89,23 +87,6 @@ class CameraQR(MavrosSensor):
             self.logger.info(f"Error detecting QR code: {e}")
             return '', None
 
-    def clear_qr_data(self):
-        """Clear stored QR data"""
-        self.last_qr_data = None
-        self.last_qr_time = 0.0
-
-    def is_qr_data_fresh(self) -> bool:
-        """Check if QR data is fresh (not expired)"""
-        if self.last_qr_data is None:
-            return False
-        return (time.time() - self.last_qr_time) < self.qr_data_timeout
-
-    def get_fresh_qr_data(self) -> tuple[str, list[list[int, int]]]:
-        """Get QR data only if it's fresh"""
-        if self.is_qr_data_fresh():
-            return self.last_qr_data
-        return None
-
     def start_camera_visualization(self, window_name: str = 'Camera Feed', size: tuple = (320, 240)):
         """Start camera visualization in separate thread"""
         global _gui_thread, _gui_running
@@ -131,10 +112,10 @@ class CameraQR(MavrosSensor):
                 cv_image = self.get_cv_image()
                 if cv_image is not None:
                     # Show fresh QR data only
-                    if self.is_qr_data_fresh():
+                    if self.last_qr_data:
                         data, points = self.last_qr_data
                         # Draw QR code
-                        if data and points is not None:
+                        if data != '' and points is not None:
                             points = np.array(points, dtype=np.int32)
                             cv2.polylines(cv_image, [points], True, (0, 255, 0), 3)
                             # Find text position
@@ -144,12 +125,6 @@ class CameraQR(MavrosSensor):
                                 text_pos = (10, 30)
                             cv2.putText(cv_image, data, text_pos, 
                                     cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
-                    
-                    # Add timestamp info
-                    cv2.putText(cv_image, f"QR Fresh: {self.is_qr_data_fresh()}", 
-                               (10, cv_image.shape[0] - 20), 
-                               cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-                    
                     resized_image = cv2.resize(cv_image, size)
                     _image_queue.put((window_name, resized_image))
                 time.sleep(0.1)
@@ -167,19 +142,17 @@ class CameraQR(MavrosSensor):
     def __str__(self) -> str:
         """Returns camera data in readable format"""
         qr_value = self.last_qr_data[0] if self.last_qr_data else 'None'
-        fresh_status = "Fresh" if self.is_qr_data_fresh() else "Expired"
         return f'Width: {self.get_width()}px\n' \
                f'Height: {self.get_height()}px\n' \
                f'Encoding: {self.get_encoding()}\n' \
-               f'Step: {self.get_step()} bytes\n' \
-               f'Last QR Val: {qr_value} ({fresh_status})'
+               f'Step: {self.get_step()} bytes' \
+               f'QR Value: {qr_value}'
     
     def subscribe_callback(self, data: Image):
         self.data = data
         detection = self.detect_qr(self.get_cv_image())
         if detection[0] != '':
             self.last_qr_data = detection
-            self.last_qr_time = time.time()
             # self.logger.info(f"QR detected: {detection[0]}")
         # self.visualize()
         # self.print_full_info()
@@ -192,7 +165,6 @@ class CameraQRDown(CameraQR):
         detection = self.detect_qr(self.get_cv_image())
         if detection[0] != '':
             self.last_qr_data = detection
-            self.last_qr_time = time.time()
             # self.logger.info(f"QR Down detected: {detection[0]}")
         # self.visualize(window_name='Camera Down Feed')
         # self.print_full_info()
