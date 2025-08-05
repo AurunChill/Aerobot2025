@@ -80,8 +80,12 @@ class CameraQR(MavrosSensor):
         
     def detect_qr(self, cv_image: np.ndarray) -> tuple[str, list[list[int, int]]]:
         """Detects QR code in an image"""
-        data, points, _ = self.qr_detector.detectAndDecode(cv_image)
-        return data, points
+        try:
+            data, points, _ = self.qr_detector.detectAndDecode(cv_image)
+            return data, points
+        except Exception as e:
+            self.logger.info(f"Error detecting QR code: {e}")
+            return '', None
 
     def start_camera_visualization(self, window_name: str = 'Camera Feed', size: tuple = (320, 240)):
         """Start camera visualization in separate thread"""
@@ -144,6 +148,9 @@ class CameraQR(MavrosSensor):
     
     def subscribe_callback(self, data: Image):
         self.data = data
+        detection = self.detect_qr(self.get_cv_image())
+        if detection[0] != '':
+            self.last_qr_data = detection
         # self.visualize()
         # self.print_full_info()
 
@@ -152,6 +159,9 @@ class CameraQRDown(CameraQR):
     TOPIC = '/camera_down'
     def subscribe_callback(self, data):
         self.data = data
+        detection = self.detect_qr(self.get_cv_image())
+        if detection[0] != '':
+            self.last_qr_data = detection
         # self.visualize(window_name='Camera Down Feed')
         # self.print_full_info()
 

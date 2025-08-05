@@ -27,7 +27,8 @@ class WayPoint:
     
 def path_to_waypoints(
         path: LineString, initial_yaw: float = 0.0, 
-        waypoint_spacing: float = 0.5, scan_height: float = 1.5
+        waypoint_spacing: float = 0.5, scan_height: float = 1.5,
+        hold_time_seconds: float = 1
     ) -> list[WayPoint]:
     """Converts path to waypoints for the drone"""
     if path.is_empty:
@@ -57,5 +58,5 @@ def path_to_waypoints(
             current_yaw = target_yaw
         else:
             relative_yaw = 0.0
-        waypoints.append(WayPoint(x, y, scan_height, relative_yaw, 0.0))
+        waypoints.append(WayPoint(x, y, scan_height, relative_yaw, hold_time_seconds))
     return waypoints

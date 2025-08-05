@@ -193,7 +193,10 @@ class MissionController:
         """
         if not self.current_mission:
             return
+        # Get current waypoint
         waypoints = self.current_mission.waypoints
+        if not waypoints or self.cur_waypoint_counter >= len(waypoints):
+            return
         # Check if current waypoint is out of range
         if self.cur_waypoint_counter >= self.current_mission.get_waypoint_count():
             return

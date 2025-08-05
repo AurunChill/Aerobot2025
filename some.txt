@@ -1,68 +1,175 @@
-Drone: (x=0.02287363074719906, y=-0.03948567435145378, z=1.1938884258270264)
+import math
+from enum import Enum
+from threading import Thread
 
-Local:
-(x=-0.6130384446050667, y=-1.502266284999855)
-(x=2.6601449250209783, y=-1.502266284999855)
-(x=2.776981228535663, y=-0.7022662849998549)
-(x=-0.5109915678480668, y=-0.7022662849998549)
-(x=-0.4385694002660504, y=0.09773371500014516)
-(x=2.906232007201559, y=0.09773371500014516)
-(x=2.8990961458753777, y=0.8977337150001452)
-(x=-0.3541394240147994, y=0.8977337150001452)
-
-Global:
-(x=-1.4750352370975484, y=0.5841240988586295)
-(x=-1.49810153531402, y=-2.688977995039924)
-(x=-0.6989447516235565, y=-2.8114490401913783)
-(x=-0.6757742315259618, y=0.4764421132317168)
-(x=0.12369554095515611, y=0.39838410117486794)
-(x=0.10012454659673854, y=-2.9463342522328233)\
+from aerobot_qr_search.missions.missions import Mission
+from aerobot_qr_search.drone import Drone
+from aerobot_qr_search.waypoints import WayPoint
+from aerobot_qr_search.mavros_lidar import Gap
 
 
+class QRMissionStatus(Enum):
+    STARTING = 0
+    ROOM_SCAN = 3
+    MOVE_TO_GAP = 4
+    QR_FLOOR_SEARCH = 6
+    LAND = 7
 
 
+class QRMission(Mission):
+    """
+    QR code mission
+    """
+    FLIGHT_Z = 1.75
 
-Drone: (x=-0.017645079642534256, y=-0.05237435922026634, z=1.3554697036743164)
+    def __init__(self, drone: Drone):
+        super().__init__(name="QR Code Mission", drone=drone)
+        self.initial_yaw = None
+        self.status: QRMissionStatus = QRMissionStatus.STARTING
+        self.takeoff_point = WayPoint(x=0.0, y=0.0, z=self.FLIGHT_Z, relative_yaw_deg=0.0, hold_time_seconds=3.0)
+        self.qr_bottom_value = None
+        self.qr_path = []
+        self.room_gaps: list[Gap] = []
+        self.gap_idx = None
+
+    def on_mission_start(self):
+        self.add_waypoints(waypoints=[self.takeoff_point, self.takeoff_point])
+        
+    def on_setpoint_callback(self):
+        self.initial_yaw
+    
+    def on_waypoint_reached(self, waypoint_index):
+        match self.status:
+            case QRMissionStatus.STARTING:
+                self._process_on_starting()
+            case QRMissionStatus.ROOM_SCAN:
+                self._process_on_room_scan()
+            case QRMissionStatus.MOVE_TO_GAP:
+                self._process_on_move_to_gap(wp_idx=waypoint_index)
+            case QRMissionStatus.QR_FLOOR_SEARCH:
+                self._process_on_qr_floor_search(wp_idx = waypoint_index)
+        self.logger.info(f"Status: {self.status.name}")
+
+    def _process_on_starting(self):
+        self.initial_yaw = self.drone.imu_sensor.get_yaw_NED()
+        self.logger.info(f"Initial yaw recorded: {self.initial_yaw:.1f}° (NED system)")
+        self.status = QRMissionStatus.ROOM_SCAN
+        self.add_waypoint(self.takeoff_point)
+
+    def _process_on_room_scan(self):
+        room_scan = self.drone.lidar.get_room_data(
+            initial_yaw=self.initial_yaw, scan_height=self.FLIGHT_Z,
+            hold_time_seconds=1, distance_from_wall=1
+        )
+        if room_scan:
+            # GAPS, WAYPOINTS ETC ARE LOCALS COORDS NOT GLOBAL
+            distances, angles, gaps, _, path, waypoints = room_scan
+            thread = Thread(target=self.drone.lidar.visualize_once, args=(distances, angles, gaps, path, waypoints))
+            thread.start()
+            self.logger.info('Room Scan Finished\nGaps found: ' + str(len(gaps)))
+            self.room_gaps = gaps
+            global_waypoints = self.drone.convert_waypoints_to_global(waypoints=waypoints)
+            self.add_waypoints(global_waypoints)
+            self.status = QRMissionStatus.QR_FLOOR_SEARCH
+
+    def _process_on_qr_floor_search(self, wp_idx: int):
+        if wp_idx == self.get_waypoint_count() - 1:
+                self.status = QRMissionStatus.ROOM_SCAN
+        if self.drone.camera_down.last_qr_data is not None:
+            qr_value = self.drone.camera_down.last_qr_data[0]
+            if qr_value != '' and self.qr_bottom_value != qr_value:
+                self.waypoints = self.waypoints[:wp_idx + 1]
+                self.gap_idx = 0
+                gap = self.room_gaps[self.gap_idx]
+                self.add_waypoints(waypoints=self.gap_waypoint_with_margin(gap=gap, safe_margin=2))
+                self.status = QRMissionStatus.MOVE_TO_GAP
+                self.logger.info('Down cam QR: ' + str(self.drone.camera_down.last_qr_data))
+
+    def _process_on_move_to_gap(self, wp_idx: int):
+        if self.drone.camera.last_qr_data is not None:
+            front_value = self.drone.camera.last_qr_data[0]
+            if front_value != '':
+                if front_value == self.qr_bottom_value:
+                    self.waypoints = self.waypoints[:wp_idx+1]
+                    self.add_waypoint(self.create_altitude_waypoint(altitude=self.FLIGHT_Z - 0.5))
+                    self.add_waypoint(self.create_forward_waypoint(distance=1))
+                    self.add_waypoint(self.create_altitude_waypoint(altitude=self.FLIGHT_Z))
+                    self.status = QRMissionStatus.ROOM_SCAN
+                else:
+                    if self.gap_idx >= len(self.room_gaps):
+                        self.add_waypoint(self.get_land_waypoint())
+                        self.status = QRMissionStatus.LAND
+                    else:
+                        self.gap_idx += 1
+                        gap = self.room_gaps[self.gap_idx]
+                        self.add_waypoints(waypoints=self.gap_waypoint_with_margin(gap=gap, safe_margin=2))
+                        self.status = QRMissionStatus.MOVE_TO_GAP
+
+    def _process_on_land(self):
+        self.status = QRMissionStatus.LAND        
+        self.drone.land_client.land()
+
+    def on_mission_complete(self):
+        return super().on_mission_complete()
+    
+    def on_setpoint_callback(self):
+        return super().on_setpoint_callback()
+    
+    def get_land_waypoint(self) -> WayPoint:
+        """Returns the land waypoint"""
+        x, y, _ = self.drone.loc_pos_sensor.get_position()
+        return WayPoint(x=x, y=y, z=0, relative_yaw_deg=0, hold_time_seconds=0)
+    
+    def create_altitude_waypoint(self, altitude: float, hold_time_seconds: float = 0.0):
+        """Returns a waypoint at the given altitude"""
+        x, y, _ = self.drone.loc_pos_sensor.get_position()
+        return WayPoint(x=x, y=y, z=altitude, relative_yaw_deg=0, hold_time_seconds=hold_time_seconds)
+    
+    def create_forward_waypoint(self, distance: float, hold_time_seconds: float = 0.0) -> WayPoint:
+        """
+        Create a waypoint directly in front of the drone at the given distance,
+        along its current heading.
+        """
+        _, _, z = self.drone.loc_pos_sensor.get_position()
+        local_dx, local_dy = distance, 0.0
+        global_x, global_y = self.drone.local_to_global(local_dx, local_dy)
+        return WayPoint(
+            x=global_x,
+            y=global_y,
+            z=z,
+            relative_yaw_deg=0.0,
+            hold_time_seconds=hold_time_seconds
+        )
+
+    def gap_waypoint_with_margin(self, gap: Gap, safe_margin: float = 0.0) -> list[WayPoint]:
+        waypoints = []
+        lx, ly = gap.center
+        # shrink it back by the safe_margin
+        dist = math.hypot(lx, ly)
+        theta_local = math.atan2(ly, lx)
+        r = max(dist - safe_margin, 0.0)
+        ox = r * math.cos(theta_local)
+        oy = r * math.sin(theta_local)
+        # convert that local (ox,oy) into global (gx,gy)
+        gx, gy = self.drone.local_to_global(ox, oy, frame="NED")
+        # compute the delta yaw to face that global point
+        current_yaw = self.drone.imu_sensor.get_yaw_ENU()
+        desired_yaw_global = math.degrees(math.atan2(
+            gy - self.drone.loc_pos_sensor.get_position().y,
+            gx - self.drone.loc_pos_sensor.get_position().x
+        ))
+        delta_yaw = ((current_yaw - desired_yaw_global + 180) % 360) - 180
+        # append the waypoint in GLOBAL coords
+        waypoints.append(WayPoint(
+            x=gx,
+            y=gy,
+            z=self.FLIGHT_Z,
+            relative_yaw_deg=delta_yaw,
+            hold_time_seconds=3.0
+        ))
+        return waypoints
 
 
-(x=-0.5108563212886442, y=-1.4682869760927297)
-(x=2.7472108336639383, y=-1.4682869760927297)
-(x=2.905929935055385, y=-0.6682869760927297)
-(x=-0.4274979176229991, y=-0.6682869760927297)
-(x=-0.3490323114084332, y=0.13171302390727035)
-(x=3.0076254889278906, y=0.13171302390727035)
-(x=2.9780820276166624, y=0.9317130239072704)
-(x=-0.2874904560637712, y=0.9317130239072704)
+Кароче, говори что не так. Почему то, если я запускаю сразу полет к проходам, то все нормально (видимо с 0 позиции, я не знаю). Но когда он едет по пути, потом находит код на полу, то уже он не так бодро летит к проходам. Он до них не долетает и вообще не поворачивается. Я не совсем понимаю что он делает. 
 
-
-(x=-1.4791330501584379, y=0.47761973244623934)
-(x=-1.5216956918787168, y=-2.7801693963511735)
-(x=-0.7238374295529133, y=-2.9493259699300856)
-(x=-0.6802902929697161, y=0.3838174257112462)
-(x=0.11861638260221137, y=0.29490749890197193)
-(x=0.07476577531312556, y=-3.0614638620768857)
-(x=0.8750834565595842, y=-3.0423739382808095)
-(x=0.9177441461722006, y=0.22291987877954403)
-
-
-x=0.008811019361019135, y=0.00723077030852437, z=1.1959383487701416
-
-
-(x=-0.5819552365341731, y=-1.5454751297594616)
-(x=2.683429443501757, y=-1.5454751297594616)
-(x=2.818319638615948, y=-0.7454751297594615)
-(x=-0.49339464689363827, y=-0.7454751297594615)
-(x=-0.39270510346319726, y=0.05452487024053854)
-(x=2.9445827839652745, y=0.05452487024053854)
-(x=2.96053663128793, y=0.8545248702405386)
-(x=-0.31426493642008635, y=0.8545248702405386)
-
-
-(x=-0.5902397808094331, y=-1.5316985369859044)
-(x=2.6749442787698525, y=-1.5678947478744563)
-(x=2.8186940447502797, y=-0.7694391326280501)
-(x=-0.49281677387949374, y=-0.7327293662676544)
-(x=-0.38326555834482134, y=0.06610535714583521)
-(x=2.9538172909991567, y=0.029112111937175417)
-(x=2.978638016463223, y=0.828886115535587)
-(x=-0.2959623522283503, y=0.8651867109562819)
+В следствии чего это может быть?

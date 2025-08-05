@@ -48,22 +48,93 @@ class Drone:
         self.attitude_sp     = AttitudeSetpoint(drone_name=self.drone_name, node=self.node)
         self.thrust_sp       = ThrustSetpoint(drone_name=self.drone_name, node=self.node)
         self.navigation_sp   = NavigationSetpoints(drone_name=self.drone_name, node=self.node)
-    
-    def convert_waypoints_to_global(self, waypoints: list[WayPoint]) -> list[WayPoint]:
-        """Converts local waypoints to global waypoints"""
-        drone_yaw_deg = self.imu_sensor.get_yaw_ENU()
-        drone_position = self.loc_pos_sensor.get_position()
-        yaw_rad = math.radians(drone_yaw_deg)
-        cos_yaw = math.cos(yaw_rad)
-        sin_yaw = math.sin(yaw_rad)
-        global_waypoints = []
-        for waypoint in waypoints:
-            global_x = drone_position.x + waypoint.x * cos_yaw - waypoint.y * sin_yaw
-            global_y = drone_position.y + waypoint.x * sin_yaw + waypoint.y * cos_yaw
-            global_waypoint = WayPoint(
-                x=global_x, y=global_y, z=waypoint.z, 
-                relative_yaw_deg=waypoint.relative_yaw_deg, 
-                hold_time_seconds=waypoint.hold_time_seconds
+
+    def local_to_global(
+        self,
+        x: float,
+        y: float,
+        frame: str = "ENU"
+    ) -> tuple[float, float]:
+        """
+        Convert a single local (x, y) to global (x, y):
+         - frame="ENU" (default): x→east, y→north
+         - frame="NED":  x→forward (north), y→right (east)
+        """
+        pos = self.loc_pos_sensor.get_position()
+        if frame == "ENU":
+            yaw_deg = self.imu_sensor.get_yaw_ENU()
+            yaw_rad = math.radians(yaw_deg)
+            c, s = math.cos(yaw_rad), math.sin(yaw_rad)
+            gx = pos.x + x*c - y*s
+            gy = pos.y + x*s + y*c
+
+        elif frame == "NED":
+            # 0° = north, +CW
+            yaw_deg = self.imu_sensor.get_yaw_NED()
+            yaw_rad = math.radians(yaw_deg)
+            c, s = math.cos(yaw_rad), math.sin(yaw_rad)
+            # local x = forward=north, y = right=east
+            # project north & east into global ENU:
+            gx = pos.x + x*s + y*c   # east
+            gy = pos.y + x*c - y*s   # north
+
+        else:
+            raise ValueError(f"Unknown frame '{frame}'")
+
+        return gx, gy
+
+    def convert_waypoints_to_global(
+        self,
+        waypoints: list[WayPoint],
+        frame: str = "ENU"
+    ) -> list[WayPoint]:
+        """
+        Converts a list of local waypoints into global waypoints.
+        frame="ENU" by default; pass frame="NED" if x=forward (north), y=right (east).
+        """
+        pos = self.loc_pos_sensor.get_position()
+        if frame == "ENU":
+            yaw_deg = self.imu_sensor.get_yaw_ENU()
+        else:
+            yaw_deg = self.imu_sensor.get_yaw_NED()
+        yaw_rad = math.radians(yaw_deg)
+        c, s = math.cos(yaw_rad), math.sin(yaw_rad)
+
+        global_wps: list[WayPoint] = []
+        for wp in waypoints:
+            x, y = wp.x, wp.y
+            if frame == "ENU":
+                gx = pos.x + x*c - y*s
+                gy = pos.y + x*s + y*c
+            else:  # NED
+                gx = pos.x + x*s + y*c
+                gy = pos.y + x*c - y*s
+
+            global_wps.append(
+                WayPoint(
+                    x=gx,
+                    y=gy,
+                    z=wp.z,
+                    relative_yaw_deg=wp.relative_yaw_deg,
+                    hold_time_seconds=wp.hold_time_seconds
+                )
             )
-            global_waypoints.append(global_waypoint)
-        return global_waypoints
+        return global_wps
+    
+    def yaw_to_face(self,
+        drone_x: float, drone_y: float,
+        target_x: float, target_y: float,
+        current_yaw: float
+    ) -> float:
+        """
+        Calculate yaw to face target
+        """
+        drone_x, drone_y = self.loc_pos_sensor.get_position()
+        dx, dy = target_x - drone_x, target_y - drone_y
+        desired_yaw = math.degrees(math.atan2(dy, dx))
+        delta = desired_yaw - current_yaw
+        while delta > 180:
+            delta -= 360
+        while delta < -180:
+            delta += 360
+        return delta
