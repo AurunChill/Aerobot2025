@@ -193,37 +193,43 @@ class QRMission(Mission):
             hold_time_seconds=hold_time_seconds
         )
     
-
     def _add_gap_waypoints(self, gap_index: int):
-            """Add waypoints to approach gap using intersection points"""
-            if gap_index >= len(self.room_gaps):
-                self.logger.error(f"Gap index {gap_index} out of range")
-                return
-            gap = self.room_gaps[gap_index] 
-            point1, point2 = gap.find_approach_points(self.gap_approach_distance)
-            self.current_gap_approach_points = (point1, point2)
-            
-            current_pos = self.drone.loc_pos_sensor.get_position()
-            dist1 = math.sqrt((point1[0] - current_pos.x)**2 + (point1[1] - current_pos.y)**2)
-            dist2 = math.sqrt((point2[0] - current_pos.x)**2 + (point2[1] - current_pos.y)**2)
-            
-            if dist1 <= dist2:
-                target_point = point1
-                self.current_approach_point_idx = 0
-            else:
-                target_point = point2  
-                self.current_approach_point_idx = 1
-            
-            approach_waypoint = WayPoint(
-                x=target_point[0],
-                y=target_point[1], 
-                z=self.FLIGHT_Z,
-                relative_yaw_deg=0.0,
-                hold_time_seconds=4.0
-            )
-            self.add_waypoint(approach_waypoint)
-            
-            self.logger.info(f"Gap {gap_index}: Flying to approach point ({target_point[0]:.2f}, {target_point[1]:.2f})")
+        """Add waypoints to approach gap using intersection points"""
+        if gap_index >= len(self.room_gaps):
+            self.logger.error(f"Gap index {gap_index} out of range")
+            return
+        gap = self.room_gaps[gap_index] 
+        point1, point2 = gap.find_approach_points(self.gap_approach_distance)
+        self.current_gap_approach_points = (point1, point2)
+
+        current_pos = self.drone.loc_pos_sensor.get_position()
+        dist1 = math.sqrt((point1[0] - current_pos.x)**2 + (point1[1] - current_pos.y)**2)
+        dist2 = math.sqrt((point2[0] - current_pos.x)**2 + (point2[1] - current_pos.y)**2)
+ 
+        if dist1 <= dist2:
+            target_point = point1
+            farther_point = point2
+            self.current_approach_point_idx = 0
+        else:
+            target_point = point2
+            farther_point = point1
+            self.current_approach_point_idx = 1
+
+        doorway_angle = math.atan2(farther_point[1] - target_point[1], farther_point[0] - target_point[0])
+        doorway_angle = (math.degrees(doorway_angle) + 360) % 360
+        drone_angle = self.drone.imu_sensor.get_yaw_ENU()
+        self.logger.info(f"Doorway angle: {doorway_angle}, drone angle: {drone_angle}")
+
+        approach_waypoint = WayPoint(
+            x=target_point[0],
+            y=target_point[1],
+            z=self.FLIGHT_Z,
+            relative_yaw_deg=drone_angle - doorway_angle,
+            hold_time_seconds=4.0
+        )
+        self.add_waypoint(approach_waypoint)
+
+        self.logger.info(f"Gap {gap_index}: Flying to approach point ({target_point[0]:.2f}, {target_point[1]:.2f})")
 
     def _local_to_global_at_scan(self, local_x: float, local_y: float) -> tuple[float, float]:
         """Convert local coordinates from scan position to global coordinates"""
