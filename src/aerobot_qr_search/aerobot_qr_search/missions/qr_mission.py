@@ -205,10 +205,7 @@ class QRMission(Mission):
         relative_yaw = target_yaw_enu - current_yaw_enu
         
         # Normalize to [-180, 180]
-        while relative_yaw > 180:
-            relative_yaw -= 360
-        while relative_yaw < -180:
-            relative_yaw += 360
+        relative_yaw = (relative_yaw + 180) % 360 - 180
         
         # Step 1: Turn towards gap (stay in place)
         turn_waypoint = WayPoint(
