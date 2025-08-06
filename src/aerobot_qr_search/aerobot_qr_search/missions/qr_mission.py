@@ -190,17 +190,14 @@ class QRMission(Mission):
             target_point = point2
             farther_point = point1
 
-        doorway_angle = math.atan2(farther_point[1] - target_point[1], farther_point[0] - target_point[0])
+        doorway_angle = -math.atan2(farther_point[1] - target_point[1], farther_point[0] - target_point[0])
         doorway_angle = (math.degrees(doorway_angle) + 360) % 360
-        drone_angle = self.drone.imu_sensor.get_yaw_ENU()
-        self.logger.error(f"Gap {gap_index}: Doorway angle: {doorway_angle}, drone angle: {drone_angle}")
-        self.logger.error(f"Gap {gap_index}: Drone must rotate: {doorway_angle - drone_angle} degrees")
 
         approach_waypoint = WayPoint(
             x=target_point[0],
             y=target_point[1],
             z=self.FLIGHT_Z,
-            relative_yaw_deg=doorway_angle - drone_angle,
+            relative_yaw_deg=doorway_angle,
             hold_time_seconds=4.0
         )
         self.add_waypoint(approach_waypoint)
