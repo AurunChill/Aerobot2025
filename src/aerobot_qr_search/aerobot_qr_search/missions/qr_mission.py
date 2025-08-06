@@ -13,6 +13,7 @@ class QRMissionStatus(Enum):
     STARTING = 0
     ROOM_SCAN = 3
     MOVE_TO_GAP = 4
+    MOVE_THROUGH_GAP = 5
     QR_FLOOR_SEARCH = 6
     LAND = 7
 
@@ -38,7 +39,6 @@ class QRMission(Mission):
         self.scan_yaw_enu = None
 
         self.current_gap_approach_points = None  # (point1, point2) 
-        self.current_approach_point_idx = 0  # 0 для первой точки, 1 для второй
         self.gap_approach_distance = 2 # расстояние подлета к проему
         
         # QR detection control
@@ -61,9 +61,11 @@ class QRMission(Mission):
             case QRMissionStatus.ROOM_SCAN:
                 self._process_on_room_scan()
             case QRMissionStatus.MOVE_TO_GAP:
-                self._process_on_move_to_gap(wp_idx=waypoint_index)
+                self._process_on_move_to_gap()
             case QRMissionStatus.QR_FLOOR_SEARCH:
                 self._process_on_qr_floor_search(wp_idx=waypoint_index)
+            case QRMissionStatus.MOVE_THROUGH_GAP:
+                self._process_on_move_through_gap(wp_idx=waypoint_index)
         self.logger.info(f"Status: {self.status.name}")
 
     def _process_on_starting(self):
@@ -144,14 +146,20 @@ class QRMission(Mission):
                 self.logger.info(f'Floor QR detected: {qr_value}. Moving to gaps.')
 
 
-    def _process_on_move_to_gap(self, wp_idx: int):
+    def _process_on_move_to_gap(self):
+        self.gap_idx += 1
         if self.gap_idx >= len(self.room_gaps):
             self.logger.warning("Reached end of gaps. Landing.")
-            self.add_waypoint(self._get_land_waypoint())
-            self.status = QRMissionStatus.LAND
-        self.gap_idx += 1
-        self._add_gap_waypoints(self.gap_idx)
+            self.add_waypoint(self.current_gap_approach_points[1])
+            self.status = QRMissionStatus.MOVE_THROUGH_GAP
+        else:
+            self._add_gap_waypoints(self.gap_idx)
 
+    def _process_on_move_through_gap(self, wp_idx: int): 
+        if wp_idx == self.get_waypoint_count() - 1:
+            print('hehe')
+            # self.status = QRMissionStatus.LAND
+            # self.add_waypoint(self._get_land_waypoint())
 
     def on_mission_complete(self):
         """Called when mission completes"""
@@ -162,45 +170,14 @@ class QRMission(Mission):
         position = self.drone.loc_pos_sensor.get_position()
         return WayPoint(x=position.x, y=position.y, z=0, relative_yaw_deg=0, hold_time_seconds=0)
     
-    def _create_altitude_waypoint(self, altitude: float, hold_time_seconds: float = 1.0):
-        """Create waypoint at specified altitude maintaining current position"""
-        position = self.drone.loc_pos_sensor.get_position()
-        return WayPoint(
-            x=position.x, 
-            y=position.y, 
-            z=altitude, 
-            relative_yaw_deg=0, 
-            hold_time_seconds=hold_time_seconds
-        )
-    
-    def _create_forward_waypoint(self, distance: float, hold_time_seconds: float = 0.0) -> WayPoint:
-        """
-        Create waypoint directly forward from current position
-        Uses NED frame: x=forward (north direction), y=right (east direction)
-        Current drone yaw determines the actual global direction
-        """
-        position = self.drone.loc_pos_sensor.get_position()
-        
-        # Move forward in NED frame (x=forward relative to drone)
-        local_dx, local_dy = distance, 0.0
-        global_x, global_y = self.drone.local_to_global(local_dx, local_dy, frame="NED")
-        
-        return WayPoint(
-            x=global_x,
-            y=global_y,
-            z=position.z,
-            relative_yaw_deg=0.0,
-            hold_time_seconds=hold_time_seconds
-        )
-    
     def _add_gap_waypoints(self, gap_index: int):
         """Add waypoints to approach gap using intersection points"""
         if gap_index >= len(self.room_gaps):
-            self.logger.error(f"Gap index {gap_index} out of range")
+            self.logger.error(f"Gap index {gap_index} out of range. Error in gap index")
             return
-        gap = self.room_gaps[gap_index] 
+        gap = self.room_gaps[gap_index]
+        self.logger.error(f"I AM GOING TO GAP {gap_index}: {gap.center[0]}, {gap.center[1]}")
         point1, point2 = gap.find_approach_points(self.gap_approach_distance)
-        self.current_gap_approach_points = (point1, point2)
 
         current_pos = self.drone.loc_pos_sensor.get_position()
         dist1 = math.sqrt((point1[0] - current_pos.x)**2 + (point1[1] - current_pos.y)**2)
@@ -209,27 +186,32 @@ class QRMission(Mission):
         if dist1 <= dist2:
             target_point = point1
             farther_point = point2
-            self.current_approach_point_idx = 0
         else:
             target_point = point2
             farther_point = point1
-            self.current_approach_point_idx = 1
 
         doorway_angle = math.atan2(farther_point[1] - target_point[1], farther_point[0] - target_point[0])
         doorway_angle = (math.degrees(doorway_angle) + 360) % 360
         drone_angle = self.drone.imu_sensor.get_yaw_ENU()
-        self.logger.info(f"Doorway angle: {doorway_angle}, drone angle: {drone_angle}")
+        self.logger.error(f"Gap {gap_index}: Doorway angle: {doorway_angle}, drone angle: {drone_angle}")
+        self.logger.error(f"Gap {gap_index}: Drone must rotate: {doorway_angle - drone_angle} degrees")
 
         approach_waypoint = WayPoint(
             x=target_point[0],
             y=target_point[1],
             z=self.FLIGHT_Z,
-            relative_yaw_deg=drone_angle - doorway_angle,
+            relative_yaw_deg=doorway_angle - drone_angle,
             hold_time_seconds=4.0
         )
         self.add_waypoint(approach_waypoint)
-
-        self.logger.info(f"Gap {gap_index}: Flying to approach point ({target_point[0]:.2f}, {target_point[1]:.2f})")
+        self.current_gap_approach_points = (approach_waypoint, WayPoint(
+            x=farther_point[0],
+            y=farther_point[1],
+            z=self.FLIGHT_Z,
+            relative_yaw_deg=0.0,
+            hold_time_seconds=4.0
+        ))
+        self.logger.error(f"Gap {gap_index}: Flying to approach point ({target_point[0]:.2f}, {target_point[1]:.2f})")
 
     def _local_to_global_at_scan(self, local_x: float, local_y: float) -> tuple[float, float]:
         """Convert local coordinates from scan position to global coordinates"""
