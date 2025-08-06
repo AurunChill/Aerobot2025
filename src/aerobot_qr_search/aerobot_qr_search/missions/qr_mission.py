@@ -29,8 +29,7 @@ class QRMission(Mission):
         self.initial_yaw = None
         self.status: QRMissionStatus = QRMissionStatus.STARTING
         self.takeoff_point = WayPoint(x=0.0, y=0.0, z=self.FLIGHT_Z, relative_yaw_deg=0.0, hold_time_seconds=3.0)
-        self.qr_bottom_value = None
-        self.qr_path = []
+
         self.room_gaps: list[Gap] = []
         self.gap_idx = None
         
@@ -42,8 +41,14 @@ class QRMission(Mission):
         self.gap_approach_distance = 2 # расстояние подлета к проему
         
         # QR detection control
+        self.qr_bottom_value = None
+        self.qr_path = []
         self.qr_detection_start_time = None
-        self.qr_detection_timeout = 5.0  # seconds to wait for QR detection at gap
+        self.gap_check_start_time = None     # When started checking gap
+        self.gap_check_duration = 3.0        # How long to check for QR
+        self.qr_check_interval = 0.2         # Check QR every 200ms
+        self.last_qr_check_time = None       # Last time we checked QR
+        self.gap_qr_detections = []          # List of QR detections at current gap
 
     def on_mission_start(self):
         """Initialize mission with takeoff waypoints"""
@@ -51,7 +56,21 @@ class QRMission(Mission):
         
     def on_setpoint_callback(self):
         """Called at 20Hz during mission execution"""
-        pass
+        if self.status == QRMissionStatus.MOVE_TO_GAP and self.gap_check_start_time is not None:
+            current_time = time.time()
+            if (self.last_qr_check_time is None or 
+                current_time - self.last_qr_check_time >= self.qr_check_interval):
+                self.last_qr_check_time = current_time
+                try:
+                    cv_image = self.drone.camera.get_cv_image()
+                    if cv_image is not None:
+                        qr_data, _ = self.drone.camera.detect_qr(cv_image)
+                        if qr_data and qr_data != '':
+                            if qr_data not in self.gap_qr_detections:
+                                self.gap_qr_detections.append(qr_data)
+                                self.logger.info(f'QR detected at gap: "{qr_data}"')
+                except Exception as e:
+                    self.logger.debug(f"QR detection error: {e}")
     
     def on_waypoint_reached(self, waypoint_index):
         """Process waypoint reached event based on current status"""
@@ -65,7 +84,7 @@ class QRMission(Mission):
             case QRMissionStatus.QR_FLOOR_SEARCH:
                 self._process_on_qr_floor_search(wp_idx=waypoint_index)
             case QRMissionStatus.MOVE_THROUGH_GAP:
-                self._process_on_move_through_gap(wp_idx=waypoint_index)
+                self._process_on_move_through_gap()
         self.logger.info(f"Status: {self.status.name}")
 
     def _process_on_starting(self):
@@ -130,47 +149,71 @@ class QRMission(Mission):
                 self.logger.warning("Reached end of floor search with QR value. This is unexpected.")
                 self.status = QRMissionStatus.ROOM_SCAN
                 return
-            
         # Check for QR code detection on bottom camera
         if self.drone.camera_down.last_qr_data is not None:
             qr_value = self.drone.camera_down.last_qr_data[0]
             if qr_value != '' and self.qr_bottom_value != qr_value:
                 self.qr_bottom_value = qr_value
                 self.qr_path.append(qr_value)
-                # Clear remaining waypoints
                 self.waypoints = self.waypoints[:wp_idx + 1]
-                # Clear QR data and start checking gaps
                 self.gap_idx = 0
-                self._add_gap_waypoints(self.gap_idx)
+                self._add_gap_waypoint(self.gap_idx)
                 self.status = QRMissionStatus.MOVE_TO_GAP
                 self.logger.info(f'Floor QR detected: {qr_value}. Moving to gaps.')
 
-
     def _process_on_move_to_gap(self):
-        self.gap_idx += 1
-        if self.gap_idx >= len(self.room_gaps):
-            self.logger.warning("Reached end of gaps. Landing.")
-            self.add_waypoint(self.current_gap_approach_points[1])
-            self.status = QRMissionStatus.MOVE_THROUGH_GAP
-        else:
-            self._add_gap_waypoints(self.gap_idx)
+        """Process arrival at gap approach point"""
+        if self.gap_check_start_time is None:
+            self.gap_check_start_time = time.time()
+            self.last_qr_check_time = None
+            self.gap_qr_detections = []
+            self.logger.info(f"Reached gap {self.gap_idx}, checking for QR for {self.gap_check_duration}s...")
+            current_wp = self.waypoints[-1]
+            hold_wp = WayPoint(
+                x=current_wp.x,
+                y=current_wp.y, 
+                z=current_wp.z,
+                relative_yaw_deg=0,
+                hold_time_seconds=self.gap_check_duration
+            )
+            self.add_waypoint(hold_wp)
+            return
+        # Check if detection time has elapsed
+        elapsed = time.time() - self.gap_check_start_time
+        if elapsed >= self.gap_check_duration:
+            # Time's up - check if we found any QR codes
+            self.gap_check_start_time = None  # Reset for next gap
+            if self.gap_qr_detections:
+                # Found QR(s) - take the first valid one
+                qr_value = self.gap_qr_detections[-1]
+                if qr_value == self.qr_bottom_value:
+                    self.add_waypoint(self.current_gap_approach_points[1])
+                    self.status = QRMissionStatus.MOVE_THROUGH_GAP
+                    self.logger.info(f'Gap QR detected: {qr_value}. Moving through gap.')
+                else:
+                    self.gap_idx += 1
+                    self._add_gap_waypoint(self.gap_idx)
 
-    def _process_on_move_through_gap(self, wp_idx: int): 
-        if wp_idx == self.get_waypoint_count() - 1:
-            print('hehe')
-            # self.status = QRMissionStatus.LAND
-            # self.add_waypoint(self._get_land_waypoint())
+    def _process_on_move_through_gap(self):
+        self.add_waypoint(self._get_hold_waypoint(duration=1)) 
+        self.status = QRMissionStatus.ROOM_SCAN
+        self.logger.info(f"Finished gap {self.gap_idx}. QR sequence: {self.qr_path}")
 
     def on_mission_complete(self):
         """Called when mission completes"""
         self.logger.info('QR Mission completed')
+
+    def _get_hold_waypoint(self, duration: float) -> WayPoint:
+        """Create hold waypoint at current position"""
+        position = self.drone.loc_pos_sensor.get_position()
+        return WayPoint(x=position.x, y=position.y, z=self.FLIGHT_Z, relative_yaw_deg=0, hold_time_seconds=duration)
 
     def _get_land_waypoint(self) -> WayPoint:
         """Create landing waypoint at current position"""
         position = self.drone.loc_pos_sensor.get_position()
         return WayPoint(x=position.x, y=position.y, z=0, relative_yaw_deg=0, hold_time_seconds=0)
     
-    def _add_gap_waypoints(self, gap_index: int):
+    def _add_gap_waypoint(self, gap_index: int):
         """Add waypoints to approach gap using intersection points"""
         if gap_index >= len(self.room_gaps):
             self.logger.error(f"Gap index {gap_index} out of range. Error in gap index")
@@ -190,14 +233,15 @@ class QRMission(Mission):
             target_point = point2
             farther_point = point1
 
-        doorway_angle = -math.atan2(farther_point[1] - target_point[1], farther_point[0] - target_point[0])
+        doorway_angle = math.atan2(farther_point[1] - target_point[1], farther_point[0] - target_point[0])
         doorway_angle = (math.degrees(doorway_angle) + 360) % 360
+        drone_angle = self.drone.imu_sensor.get_yaw_ENU()
 
         approach_waypoint = WayPoint(
             x=target_point[0],
             y=target_point[1],
             z=self.FLIGHT_Z,
-            relative_yaw_deg=doorway_angle,
+            relative_yaw_deg=drone_angle - doorway_angle,
             hold_time_seconds=4.0
         )
         self.add_waypoint(approach_waypoint)

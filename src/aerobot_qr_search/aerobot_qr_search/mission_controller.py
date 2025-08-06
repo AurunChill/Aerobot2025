@@ -38,6 +38,7 @@ class MissionController:
         self.waypoint_reached_time = None
 
         self.initial_yaw = None
+        self.waypoint_start_yaw = None 
         
         # Tolerances for waypoint completion
         self.position_tolerance = 0.8  # meters
@@ -188,22 +189,19 @@ class MissionController:
             self.emergency_stop()
     
     def _execute_current_waypoint(self):
-        """
-        Execute current waypoint and check completion using sensor data
-        """
+        """Execute current waypoint and check completion using sensor data"""
         if not self.current_mission:
             return
-        # Get current waypoint
         waypoints = self.current_mission.waypoints
         if not waypoints or self.cur_waypoint_counter >= len(waypoints):
             return
-        # Check if current waypoint is out of range
         if self.cur_waypoint_counter >= self.current_mission.get_waypoint_count():
             return
-        # Execute current waypoint
         wp = waypoints[self.cur_waypoint_counter]
-        # Calculate target absolute yaw in NED system
-        target_absolute_yaw_ned = (self.initial_yaw + wp.relative_yaw_deg) % 360
+        if self.waypoint_start_yaw is None:
+            self.waypoint_start_yaw = self.drone.imu_sensor.get_yaw_NED()
+            self.logger.info(f"Starting waypoint {self.cur_waypoint_counter+1} from yaw: {self.waypoint_start_yaw:.1f}°")
+        target_absolute_yaw_ned = (self.waypoint_start_yaw + wp.relative_yaw_deg) % 360
         # Convert from NED to ENU for publish_setpoint
         target_absolute_yaw_enu = self._ned_to_enu_yaw(target_absolute_yaw_ned)
         yaw_rad = math.radians(target_absolute_yaw_enu)
@@ -217,41 +215,36 @@ class MissionController:
                                 f"Target: ({wp.x:.2f}, {wp.y:.2f}, {wp.z:.2f}) "
                                 f"yaw={wp.relative_yaw_deg:.1f}° "
                                 f"Holding for {wp.hold_time_seconds}s...")
-                # Mission-specific waypoint reached logic
                 self.current_mission.on_waypoint_reached(self.cur_waypoint_counter)
             # Wait for hold time
             if wp.hold_time_seconds <= 0 or (time.time() - self.waypoint_reached_time >= wp.hold_time_seconds):
                 self.cur_waypoint_counter += 1
                 self.waypoint_reached_time = None
+                self.waypoint_start_yaw = None  # RESET for next waypoint
                 if self.cur_waypoint_counter < len(waypoints):
                     self.logger.info(f"Moving to waypoint {self.cur_waypoint_counter + 1}")
     
     def _is_waypoint_reached(self, target_x: float, target_y: float, 
-                           target_z: float, target_yaw_relative: float) -> bool:
-        """
-        Check if waypoint is reached using REAL SENSOR DATA
-        All comparisons done in NED system
-        """
+                        target_z: float, target_yaw_relative: float) -> bool:
+        """Check if waypoint is reached using REAL SENSOR DATA"""
         current_pos = self.drone.loc_pos_sensor.get_position()        
         current_yaw_ned = self.drone.imu_sensor.get_yaw_NED()
-        
-        # Calculate absolute target yaw in NED system
-        target_abs_yaw_ned = (self.initial_yaw + target_yaw_relative) % 360
-
+        if self.waypoint_start_yaw is not None:
+            target_abs_yaw_ned = (self.waypoint_start_yaw + target_yaw_relative) % 360
+        else:
+            # Fallback to initial_yaw if waypoint_start_yaw not set
+            target_abs_yaw_ned = (self.initial_yaw + target_yaw_relative) % 360
         # Calculate 3D distance error
         pos_error = math.sqrt((current_pos.x - target_x)**2 + 
-                              (current_pos.y - target_y)**2 + 
-                              (current_pos.z - target_z)**2)
-
+                            (current_pos.y - target_y)**2 + 
+                            (current_pos.z - target_z)**2)
         # Calculate yaw error
         yaw_error = abs(current_yaw_ned - target_abs_yaw_ned)
         if yaw_error > 180:
             yaw_error = 360 - yaw_error
-            
         # Check tolerances
         position_ok = pos_error < self.position_tolerance
         yaw_ok = yaw_error < self.yaw_tolerance
-
         return position_ok and yaw_ok
     
     def print_sensor_debug(self):
