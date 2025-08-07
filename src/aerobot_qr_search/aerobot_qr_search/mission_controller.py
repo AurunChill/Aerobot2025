@@ -193,6 +193,13 @@ class MissionController:
         if not self.current_mission:
             return
         waypoints = self.current_mission.waypoints
+        if self.cur_waypoint_counter >= len(waypoints) and len(waypoints) > 0:
+            # Waypoints were trimmed, adjust counter
+            self.cur_waypoint_counter = len(waypoints) - 1
+            self.waypoint_start_yaw = None
+            self.waypoint_reached_time = None
+            self.logger.info(f"Waypoints trimmed, adjusted counter to {self.cur_waypoint_counter}")
+    
         if not waypoints or self.cur_waypoint_counter >= len(waypoints):
             return
         if self.cur_waypoint_counter >= self.current_mission.get_waypoint_count():

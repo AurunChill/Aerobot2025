@@ -36,6 +36,13 @@ class Gap:
     def center(self): 
         return ((self.x1 + self.x2) / 2, (self.y1 + self.y2) / 2)
     
+    def in_range(self, other: "Gap", radius: float) -> bool:
+        """Check if another gap's center is in range of this gap's center"""
+        center1 = self.center
+        center2 = other.center
+        distance = math.sqrt((center1[0] - center2[0])**2 + (center1[1] - center2[1])**2)
+        return distance <= radius
+    
     def find_approach_points(self, dist_from_center: float) -> Tuple[Tuple[float, float], Tuple[float, float]]:
         """
         Finds two points to approach the gap using circle intersection.
@@ -192,9 +199,9 @@ class Lidar(MavrosSensor):
         return [(r * math.cos(theta), r * math.sin(theta)) for r, theta in scan]
     
     def find_gaps(
-            self, ranges: list[float] = None, angles: list[float] = None, 
-            deep_threshold: float = 2.0, min_gap_width: float = 0.8
-        ) -> list[Gap]:
+        self, ranges: list[float] = None, angles: list[float] = None,
+        deep_threshold: float = 2.0, min_gap_width: float = 0.5, max_gap_width: float = 2.5
+    ) -> list[Gap]:
         """Find doorway gaps in the lidar data"""
         if ranges is None:
             ranges = self.get_ranges()
@@ -214,8 +221,11 @@ class Lidar(MavrosSensor):
                     y1 = ranges[gap_start_idx] * math.sin(angles[gap_start_idx])
                     x2 = ranges[j] * math.cos(angles[j])
                     y2 = ranges[j] * math.sin(angles[j])
+                    
                     gap = Gap(x1=x1, x2=x2, y1=y1, y2=y2, start_idx=gap_start_idx, end_idx=j)
-                    if gap.width >= min_gap_width:
+                    
+                    # Check both min and max width constraints
+                    if min_gap_width <= gap.width <= max_gap_width:
                         gaps.append(gap)
                     i = j
                 else:
@@ -223,7 +233,7 @@ class Lidar(MavrosSensor):
             else:
                 i += 1
         return gaps
-    
+
     def filter_by_degree(self, degree: int) -> list[tuple[float, float]]:
         """Filters lidar scan by angle in degrees"""
         result = []
@@ -309,7 +319,6 @@ class Lidar(MavrosSensor):
         return LineString()
     
     def get_room_data(self,
-            initial_yaw: float = 0.0,
             waypoint_spacing: float = 0.5,
             scan_height: float = 1.5,
             distance_from_wall: float = 1,
