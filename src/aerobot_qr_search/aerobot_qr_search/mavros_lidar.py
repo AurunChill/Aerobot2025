@@ -322,7 +322,9 @@ class Lidar(MavrosSensor):
             waypoint_spacing: float = 0.5,
             scan_height: float = 1.5,
             distance_from_wall: float = 1,
-            hold_time_seconds: float = 1
+            hold_time_seconds: float = 1,
+            b_step: float = 0.8,
+            b_angle: float = 0.0
         ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString, list[tuple[float, float]]]:
         if np.isinf(self.get_ranges()).any():
             return
@@ -331,7 +333,7 @@ class Lidar(MavrosSensor):
             return
         gaps = self.find_gaps(ranges, angles)
         room_polygon = self.create_room_polygon(gaps, ranges, angles)
-        path = self.boustrophedon_path(room_polygon, 0.8, 0.0, safety_margin=distance_from_wall)
+        path = self.boustrophedon_path(room_polygon, b_step, b_angle, safety_margin=distance_from_wall)
         waypoints = path_to_waypoints(
             path=path,
             waypoint_spacing=waypoint_spacing, scan_height=scan_height,

@@ -13,6 +13,12 @@ from rclpy.node import Node
 
 from aerobot_qr_search.mavros_sensors import MavrosSensor
 
+try:
+    from pyzbar.pyzbar import decode as zbar_decode
+    HAS_PYZBAR = True
+except ImportError:
+    HAS_PYZBAR = False
+    print("Warning: pyzbar not available. Using OpenCV only.")
 
 _gui_thread = None
 _gui_running = False
@@ -20,20 +26,15 @@ _image_queue = queue.Queue()
 
 
 def _global_gui_loop():
-    """Global GUI loop for camera visualization in separate thread"""
+    """ Global GUI loop """
     while _gui_running:
         try:
-            # Получаем все изображения из очереди
-            while not _image_queue.empty():
-                window_name, image = _image_queue.get_nowait()
-                cv2.imshow(window_name, image)
-            
-            cv2.waitKey(1)  # Только один waitKey для всех окон
-            time.sleep(0.01)
-        except queue.Empty:
-            time.sleep(0.01)
-        except Exception as e:
-            time.sleep(0.01)
+            window_name, frame = _image_queue.get(timeout=1)
+            cv2.imshow(window_name, frame)
+            if cv2.waitKey(1) == 27:
+                break
+        except:
+            continue
 
 
 class CameraQR(MavrosSensor):
@@ -45,29 +46,55 @@ class CameraQR(MavrosSensor):
         self.bridge = CvBridge()
         self.thread = None
         self.visualizing = False
-        self.detector = ()
         self.qr_detector = cv2.QRCodeDetector()
         self.last_qr_data: tuple[str, list[list[int, int]]] = None
+        # Enhanced detection flags
+        self.enhance_search = False
+        self.multidetect = False
+        # Camera parameters (will be calculated from image)
+        self.hfov = 69.0  # Default horizontal FOV in degrees
+        self.vfov = 42.0  # Default vertical FOV in degrees
+        # Detection buffer for multidetect
+        self.detection_buffer = []
+        self.buffer_size = 3
+        self.last_detection_time = 0
+        self.detection_interval = 0.1
+
+    def calculate_fov(self):
+        """Calculate FOV based on image dimensions"""
+        if hasattr(self, 'data') and self.data:
+            width = self.get_width()
+            height = self.get_height()
+            # Assuming standard camera sensor
+            # For typical drone camera with 4:3 aspect ratio
+            aspect_ratio = width / height
+            if aspect_ratio > 1.4:  # 16:9 or similar
+                self.hfov = 100.0
+                self.vfov = 67.7
+            else:  # 4:3 or similar
+                self.hfov = 69.0
+                self.vfov = 42.0
+            self.logger.debug(f"Camera FOV calculated: HFOV={self.hfov}°, VFOV={self.vfov}°")
 
     def get_width(self) -> int:
         """Returns image width in pixels"""
-        return self.data.width
+        return self.data.width if hasattr(self, 'data') and self.data else 640
     
     def get_height(self) -> int:
         """Returns image height in pixels"""
-        return self.data.height
+        return self.data.height if hasattr(self, 'data') and self.data else 480
     
     def get_encoding(self) -> str:
         """Returns image encoding (e.g., 'bgr8', 'rgb8', 'mono8')"""
-        return self.data.encoding
+        return self.data.encoding if hasattr(self, 'data') and self.data else 'bgr8'
     
     def get_step(self) -> int:
         """Returns full row length in bytes"""
-        return self.data.step
+        return self.data.step if hasattr(self, 'data') and self.data else 0
     
     def get_image_data(self) -> bytes:
         """Returns raw image data as bytes"""
-        return self.data.data
+        return self.data.data if hasattr(self, 'data') and self.data else b''
     
     def get_cv_image(self) -> np.ndarray:
         """Converts ROS Image to OpenCV format"""
@@ -75,16 +102,118 @@ class CameraQR(MavrosSensor):
             cv_image = self.bridge.imgmsg_to_cv2(self.data, "bgr8")
             return cv_image
         except Exception as e:
-            self.logger.info(f"Error converting image: {e}")
+            self.logger.debug(f"Error converting image: {e}")
             return None
-        
-    def detect_qr(self, cv_image: np.ndarray) -> tuple[str, list[list[int, int]]]:
-        """Detects QR code in an image"""
+    
+    def apply_fast_gamma(self, img):
+        """Apply fast gamma correction for better QR detection"""
+        table = np.array([min(255, int((i / 255.0) ** 0.5 * 255)) for i in range(256)]).astype("uint8")
+        return cv2.LUT(img, table)
+    
+    def detect_qr_pyzbar(self, img):
+        """Detect QR using pyzbar"""
+        if not HAS_PYZBAR:
+            return []
+        detections = []
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if len(img.shape) == 3 else img
         try:
+            decoded = zbar_decode(gray)
+            for obj in decoded:
+                pts = []
+                if hasattr(obj, 'polygon') and obj.polygon:
+                    pts = [[p.x, p.y] for p in obj.polygon]
+                else:
+                    r = obj.rect
+                    pts = [[r.left, r.top], 
+                          [r.left + r.width, r.top],
+                          [r.left + r.width, r.top + r.height],
+                          [r.left, r.top + r.height]]
+                data = obj.data.decode('utf-8') if obj.data else ''
+                if data:
+                    detections.append((data, np.array(pts)))
+        except:
+            pass
+        return detections
+    
+    def detect_qr_opencv(self, img):
+        """Detect QR using OpenCV"""
+        try:
+            data, points, _ = self.qr_detector.detectAndDecode(img)
+            if data and points is not None:
+                return [(data, points.reshape(-1, 2))]
+        except:
+            pass
+        return []
+    
+    def detect_qr_enhanced(self, cv_image: np.ndarray) -> tuple[str, np.ndarray, tuple[float, float]]:
+        """Enhanced QR detection with multiple methods and offset calculation"""
+        if cv_image is None:
+            return '', None, None
+        h, w = cv_image.shape[:2]
+        img_cx, img_cy = w / 2.0, h / 2.0
+        all_detections = []
+        imgs_to_try = [cv_image]
+        if self.enhance_search:
+            # Fast gamma correction
+            gamma_img = self.apply_fast_gamma(cv_image)
+            imgs_to_try.append(gamma_img)
+            
+            # Also try with sharpening
+            kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]], dtype=np.float32)
+            sharp_img = cv2.filter2D(cv_image, -1, kernel)
+            imgs_to_try.append(sharp_img)
+        # Try detection on each image
+        for img in imgs_to_try:
+            # Try pyzbar first (usually more robust)
+            if HAS_PYZBAR:
+                detections = self.detect_qr_pyzbar(img)
+                all_detections.extend(detections)
+            # Try OpenCV as fallback
+            if not all_detections:
+                detections = self.detect_qr_opencv(img)
+                all_detections.extend(detections)
+        # Process detections
+        if all_detections:
+            # Use first valid detection
+            data, pts = all_detections[0]
+            # Calculate center of QR code
+            qr_cx = np.mean(pts[:, 0])
+            qr_cy = np.mean(pts[:, 1])
+            # Calculate offset from image center (in pixels)
+            offset_x_px = qr_cx - img_cx
+            offset_y_px = qr_cy - img_cy
+            # Calculate offset in meters
+            height_m = 2.0  # Current flight height
+            # Convert pixel offset to angular offset
+            angle_x = (offset_x_px / (w/2)) * math.radians(self.hfov / 2)
+            angle_y = (offset_y_px / (h/2)) * math.radians(self.vfov / 2)
+            # Convert angular offset to lateral offset in CAMERA/DRONE LOCAL coordinates
+            # Camera X axis points right, Y axis points down
+            # Drone X axis points forward, Y axis points left
+            # So we need to swap and negate appropriately
+            # In drone body frame:
+            # forward/backward (drone X) corresponds to camera Y (but inverted because camera Y points down)
+            # left/right (drone Y) corresponds to camera X (but inverted for correct direction)
+            local_forward = -math.tan(angle_y) * height_m  # negative because camera Y is down
+            local_right = math.tan(angle_x) * height_m
+            # Return data, points, and LOCAL offset (forward, right) in drone body frame
+            # These will need to be transformed to global coordinates when used
+            return data, pts, (local_forward, local_right)
+        return '', None, None
+        
+    def detect_qr(self, cv_image: np.ndarray, apply_filters: bool = False) -> tuple[str, list[list[int, int]]]:
+        """Legacy detection method for compatibility"""
+        if self.enhance_search or apply_filters:
+            data, pts, _ = self.detect_qr_enhanced(cv_image)
+            return data, pts.tolist() if pts is not None else None
+        # Simple OpenCV detection
+        try:
+            if cv_image is None:
+                return '', None
             data, points, _ = self.qr_detector.detectAndDecode(cv_image)
-            return data, points
+            return data, points.tolist() if points is not None else None
         except Exception as e:
-            self.logger.info(f"Error detecting QR code: {e}")
+            self.logger.debug(f"QR detection error: {e}")
             return '', None
 
     def start_camera_visualization(self, window_name: str = 'Camera Feed', size: tuple = (320, 240)):
@@ -94,7 +223,6 @@ class CameraQR(MavrosSensor):
             _gui_running = True
             _gui_thread = Thread(target=_global_gui_loop, daemon=True)
             _gui_thread.start()
-        # Запускаем свой поток для подготовки изображений
         self.visualizing = True
         self.camera_thread = Thread(target=self._camera_loop, args=(window_name, size), daemon=True)
         self.camera_thread.start()
@@ -111,23 +239,22 @@ class CameraQR(MavrosSensor):
             try:
                 cv_image = self.get_cv_image()
                 if cv_image is not None:
-                    # Show fresh QR data only
                     if self.last_qr_data:
                         data, points = self.last_qr_data
-                        # Draw QR code
                         if data != '' and points is not None:
-                            points = np.array(points, dtype=np.int32)
+                            points = np.array(points, dtype=np.int32).reshape((-1, 1, 2))
                             cv2.polylines(cv_image, [points], True, (0, 255, 0), 3)
-                            # Find text position
-                            if len(points) > 0 and len(points[0]) > 0:
-                                text_pos = (points[0][0][0], points[0][0][1] - 10)
+
+                            if points.shape[0] > 0:
+                                x0, y0 = points[0, 0]
+                                text_pos = (int(x0), int(y0) - 10)
                             else:
                                 text_pos = (10, 30)
                             cv2.putText(cv_image, data, text_pos, 
                                     cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
                     resized_image = cv2.resize(cv_image, size)
                     _image_queue.put((window_name, resized_image))
-                time.sleep(0.1)
+                time.sleep(0.03) 
             except Exception as e:
                 self.logger.error(f"Camera loop error: {e}")
                 time.sleep(0.1)
@@ -145,32 +272,86 @@ class CameraQR(MavrosSensor):
         return f'Width: {self.get_width()}px\n' \
                f'Height: {self.get_height()}px\n' \
                f'Encoding: {self.get_encoding()}\n' \
-               f'Step: {self.get_step()} bytes' \
+               f'Step: {self.get_step()} bytes\n' \
                f'QR Value: {qr_value}'
     
     def subscribe_callback(self, data: Image):
         self.data = data
-        detection = self.detect_qr(self.get_cv_image())
-        if detection[0] != '':
-            self.last_qr_data = detection
-            # self.logger.info(f"QR detected: {detection[0]}")
-        # self.visualize()
-        # self.print_full_info()
+        # Calculate FOV on first frame
+        if not hasattr(self, '_fov_calculated'):
+            self.calculate_fov()
+            self._fov_calculated = True
+        cv_image = self.get_cv_image()
+        if cv_image is not None:
+            qr_detection = self.detect_qr(cv_image, apply_filters=False)
+            if qr_detection and qr_detection[0]:
+                self.last_qr_data = qr_detection
 
 
 class CameraQRDown(CameraQR):
     TOPIC = '/camera_down'
+    
+    def __init__(self, drone_name: str, node: Node):
+        super().__init__(drone_name, node)
+        # Bottom camera typically has wider FOV
+        self.hfov = 100.0
+        self.vfov = 67.7
+        # Enhanced detection enabled by default for bottom camera
+        self.enhance_search = False
+        self.multidetect = False
+        # For position tracking
+        self.last_offset_data = None
+    
+    def get_qr_with_offset(self, cv_image: np.ndarray = None) -> tuple[str, tuple[float, float]]:
+        """Get QR code and offset for landing in LOCAL drone coordinates"""
+        if cv_image is None:
+            cv_image = self.get_cv_image()
+        if cv_image is None:
+            return '', None
+        data, _, offset = self.detect_qr_enhanced(cv_image)
+        if data:
+            # offset is (forward, right) in drone local frame
+            self.last_offset_data = (data, offset)
+            return data, offset
+        return '', None
+    
+    def is_qr_centered(self, threshold_percent: float = 10.0) -> bool:
+        """Check if QR code is centered within threshold"""
+        cv_image = self.get_cv_image()
+        if cv_image is None:
+            return False
+        data, _, offset = self.detect_qr_enhanced(cv_image)
+        if not data or offset is None:
+            return False
+        h, w = cv_image.shape[:2]
+        # Threshold in pixels (10% of image radius)
+        threshold_px = math.sqrt((w/2)**2 + (h/2)**2) * (threshold_percent / 100.0)
+        # Convert offset to pixels for checking
+        offset_x_px = abs(offset[0] / 2.0 * w / math.tan(math.radians(self.hfov/2)))
+        offset_y_px = abs(offset[1] / 2.0 * h / math.tan(math.radians(self.vfov/2)))
+        distance_px = math.sqrt(offset_x_px**2 + offset_y_px**2)
+        return distance_px < threshold_px
+    
     def subscribe_callback(self, data):
         self.data = data
-        detection = self.detect_qr(self.get_cv_image())
-        if detection[0] != '':
-            self.last_qr_data = detection
-            # self.logger.info(f"QR Down detected: {detection[0]}")
-        # self.visualize(window_name='Camera Down Feed')
-        # self.print_full_info()
+        # Calculate FOV on first frame
+        if not hasattr(self, '_fov_calculated'):
+            self.calculate_fov()
+            self._fov_calculated = True
+        cv_image = self.get_cv_image()
+        if cv_image is not None:
+            if self.enhance_search or self.multidetect:
+                # Use enhanced detection
+                data, pts, offset = self.detect_qr_enhanced(cv_image)
+                if data:
+                    self.last_qr_data = (data, pts.tolist() if pts is not None else None)
+                    self.last_offset_data = (data, offset)
+            else:
+                # Simple detection
+                qr_detection = self.detect_qr(cv_image, apply_filters=True)
+                if qr_detection and qr_detection[0]:
+                    self.last_qr_data = qr_detection
 
-
-# Остальные классы остаются без изменений...
 class DepthCamera(MavrosSensor):
     TOPIC = '/depth_camera'
     msg_type = Image
