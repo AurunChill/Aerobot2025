@@ -129,6 +129,7 @@ class IMU_Sensor(MavrosSensor):
         w: float"""
         return self.data.orientation
     
+    
     def get_yaw_NED(self) -> float:
         """Returns yaw in degrees
         0° - north, 90° - east, 180° - south, 270° - west"""
@@ -150,6 +151,35 @@ class IMU_Sensor(MavrosSensor):
         if yaw_deg < 0:
             yaw_deg += 360
         return yaw_deg
+    
+    def get_pitch(self) -> float:
+        """Returns pitch in degrees (rotation around Y axis)
+        Positive: nose up, Negative: nose down
+        Range: -90° to +90°"""
+        orientation = self.get_orientation()
+        x, y, z, w = orientation.x, orientation.y, orientation.z, orientation.w
+        # Calculate pitch
+        sinp = 2.0 * (w * y - z * x)
+        # Check for gimbal lock
+        if abs(sinp) >= 1:
+            pitch_rad = math.copysign(math.pi / 2, sinp)  # Use ±90 degrees if out of range
+        else:
+            pitch_rad = math.asin(sinp)
+        pitch_deg = math.degrees(pitch_rad)
+        return pitch_deg
+
+    def get_roll(self) -> float:
+        """Returns roll in degrees (rotation around X axis)
+        Positive: right wing down, Negative: left wing down
+        Range: -180° to +180°"""
+        orientation = self.get_orientation()
+        x, y, z, w = orientation.x, orientation.y, orientation.z, orientation.w
+        # Calculate roll
+        sinr_cosp = 2.0 * (w * x + y * z)
+        cosr_cosp = 1.0 - 2.0 * (x * x + y * y)
+        roll_rad = math.atan2(sinr_cosp, cosr_cosp)
+        roll_deg = math.degrees(roll_rad)
+        return roll_deg
 
     def subscribe_callback(self, data: Imu):
         """Callback function for IMU data subscription"""

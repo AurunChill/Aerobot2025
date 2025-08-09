@@ -28,7 +28,7 @@ class QRMission(Mission):
     """QR code mission for room exploration"""
     FLIGHT_Z = 2  # Flight height for search
     PATH_WAIT = 1.5 # Seconds to wait on each waypoint of the roomscan's path
-    B_WALL_DISTANCE = 1
+    B_WALL_DISTANCE = 0.6
     B_STEP = 0.8 # Step size for roomscan
     B_WAYPOINT_DISTANCE = 0.5 # Distance between roomscan waypoints
 
@@ -47,6 +47,7 @@ class QRMission(Mission):
         # Scan position for coordinate conversion
         self.scan_position = None
         self.scan_yaw_enu = None
+        self.is_rescan = False
         
         # Gap approach
         self.current_gap_approach_points = None
@@ -55,7 +56,7 @@ class QRMission(Mission):
         
         # QR detection
         self.qr_bottom_value = None
-        self.qr_path = ['11', '9', '11', '7', '3']
+        self.qr_path = []
         self.qr_detection_start_time = None
         self.gap_check_start_time = None
         self.gap_check_duration = 4.0
@@ -76,7 +77,7 @@ class QRMission(Mission):
         self.logger.info("Mission QR mission started")
         self._enable_enhanced_detection()
         self._add_takeoff_waypoint()
-        self.status = QRMissionStatus.FIND_LAND
+        self.status = QRMissionStatus.ROOM_SCAN
     
     def on_setpoint_callback(self):
         """Called at 20Hz during mission execution"""
@@ -118,11 +119,25 @@ class QRMission(Mission):
     
     def _process_on_room_scan(self, wp_idx: int):
         """Scan room, detect gaps, and start floor search pattern"""
+        if not self.drone.is_stable():
+            return
         room_data = self._define_short_path()
         if not room_data:
             self._initiate_landing("Room scan failed")
             return
+        prev_gaps_count = len(self.room_gaps)
+        prev_waypoints_count = len(self.room_waypoints)
         self._process_room_data(room_data)
+        new_gaps = len(self.room_gaps) - prev_gaps_count
+        new_waypoints = len(self.room_waypoints) - prev_waypoints_count
+        added_any = (new_gaps > 0) or (new_waypoints > 0)
+        if self.is_rescan:
+            self.is_rescan = False  # reset flag (one-shot)
+            if not added_any and self.room_waypoints:
+                self.logger.info("Rescan yielded no new gaps/waypoints — reusing existing room_waypoints for QR search")
+                self.waypoints = list(self.room_waypoints)
+                self.status = QRMissionStatus.QR_FLOOR_SEARCH
+                return
         if self.qr_bottom_value is not None:
             self._prepare_gap_approach(wp_idx)
         else:
@@ -146,7 +161,6 @@ class QRMission(Mission):
     def _process_on_move_through_gap(self):
         """Process movement through gap"""
         self._reset_room_data()
-        
         if self._need_more_qr_codes():
             self._continue_exploration()
         else:
@@ -183,6 +197,7 @@ class QRMission(Mission):
         """Process landing"""
         self.logger.info("Landing sequence complete - calling land service")
         self.drone.land_client.land()
+        self.on_mission_complete()
 
     # ==================== ROOM SCANNING ====================
     
@@ -374,13 +389,41 @@ class QRMission(Mission):
         """Check if new QR detected on floor"""
         if self.drone.camera_down.last_qr_data is None:
             return False
-        
         qr_value = self.drone.camera_down.last_qr_data[0]
         if qr_value != '' and self.qr_bottom_value != qr_value:
+            if not self._validate_floor_qr(qr_value):
+                return False
             self.qr_bottom_value = qr_value
             self.qr_path.append(qr_value)
             return True
         return False
+
+    def _validate_floor_qr(self, qr_value: str) -> bool:
+        """Check if QR is in current room or behind a gap"""
+        _, local_offset = self.drone.camera_down.get_qr_with_offset()
+        if not local_offset:
+            return True  
+        position = self.drone.loc_pos_sensor.get_position()
+        qr_global_x, qr_global_y = GlobalLocal.local_to_global_offset(
+            local_offset[0], local_offset[1], self.drone.imu_sensor.get_yaw_ENU()
+        )
+        qr_global_x += position.x
+        qr_global_y += position.y
+        # Find the nearest gap to QR
+        min_gap_distance = float('inf')
+        for gap in self.room_gaps:
+            gap_center_x, gap_center_y = gap.center
+            gap_to_qr_dist = math.sqrt((gap_center_x - qr_global_x)**2 + 
+                                    (gap_center_y - qr_global_y)**2)
+            min_gap_distance = min(min_gap_distance, gap_to_qr_dist)
+        # distance from QR to drone
+        drone_to_qr_dist = math.sqrt((position.x - qr_global_x)**2 + 
+                                    (position.y - qr_global_y)**2)
+        # If gap closer than QR, ignore
+        if min_gap_distance < drone_to_qr_dist:
+            self.logger.warning(f"QR '{qr_value}' detected behind gap (gap_dist={min_gap_distance:.2f}, drone_dist={drone_to_qr_dist:.2f}), ignoring")
+            return False
+        return True
 
     # ==================== GAP NAVIGATION ====================
     
@@ -430,11 +473,16 @@ class QRMission(Mission):
             return
         self._move_to_next_gap()
 
-    
     def _fly_through_gap(self):
         """Fly through the current gap"""
         self.waypoints = []
-        self.add_waypoints(self.current_gap_approach_points[1] * 2)
+        through_gap_wp = self.current_gap_approach_points[1]
+        self.add_waypoint(through_gap_wp)
+        stabilization_wp = WayPoint(
+            x=through_gap_wp.x, y=through_gap_wp.y, z=through_gap_wp.z,
+            relative_yaw_deg=0, hold_time_seconds=3.0  
+        )
+        self.add_waypoint(stabilization_wp)
         self.status = QRMissionStatus.MOVE_THROUGH_GAP
         self.logger.info(f'Gap QR detected: {self.gap_qr_detections[-1]}. Moving through gap.')
     
@@ -451,6 +499,7 @@ class QRMission(Mission):
         self.logger.warning("All gaps checked. Moving to rescan position.")
         if not self.safe_path_to_last:
             return
+        self.is_rescan = True
         scan_ned = (90 - self.scan_yaw_enu) % 360
         relative_yaw = -((self.drone.imu_sensor.get_yaw_NED() - scan_ned + 180) % 360) - 180
         self.safe_path_to_last.insert(0, self._get_hold_waypoint(
@@ -519,6 +568,7 @@ class QRMission(Mission):
         """Reset all room data after passing through gap"""
         self.last_room_gaps = self.room_gaps
         self.room_gaps = []
+        self.is_rescan = False
         self.gaps_before_rescan = 0
         self.room_last_waypoint = None
         self.room_waypoints = []

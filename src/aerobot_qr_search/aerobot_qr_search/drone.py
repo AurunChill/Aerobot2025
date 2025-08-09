@@ -49,6 +49,12 @@ class Drone:
         self.thrust_sp       = ThrustSetpoint(drone_name=self.drone_name, node=self.node)
         self.navigation_sp   = NavigationSetpoints(drone_name=self.drone_name, node=self.node)
 
+    def is_stable(self, threshold: float = 5.0) -> bool:
+        """Check if drone is stable enough for scanning"""
+        pitch = abs(self.imu_sensor.get_pitch())
+        roll = abs(self.imu_sensor.get_roll())
+        return pitch < threshold and roll < threshold
+
     def yaw_to_face(self, target_x: float, target_y: float) -> float:
         """
         Calculate minimal signed yaw (degrees) the drone must rotate to face (target_x, target_y)
