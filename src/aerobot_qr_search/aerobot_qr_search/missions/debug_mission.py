@@ -30,7 +30,7 @@ class DebugMission(Mission):
         print("INDEX IS ", waypoint_index)
         if waypoint_index == 0:
             scan_yaw = 9
-            degree = scan_yaw - self.drone.imu_sensor.get_yaw_ENU()
+            degree = scan_yaw - self.drone.imu_sensor.get_yaw_ENU() 
             room_scan = self.drone.lidar.get_room_data(b_angle=degree, b_step=0.8, scan_height=2, waypoint_spacing=1, distance_from_wall=1.25, hold_time_seconds=0)
             distances, angles, scaned_gaps, _, path, waypoints = room_scan
             start, end = waypoints[0], waypoints[-1]

@@ -458,50 +458,48 @@ class Lidar(MavrosSensor):
                     hold_time_seconds: float = 1,
                     b_step: float = 0.8,
                     b_angle: float = 0.0,
-                    path_type: str = "boustrophedon") -> tuple:
+        ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString, list[WayPoint]]:
         """
         Generate room data with different path types
         path_type: "boustrophedon", "perimeter", "wall_midpoint"
         """
-        if np.isinf(self.get_ranges()).any():
-            return
-        
-        ranges, angles = self.get_shifted_to_min_data(
-            self.get_ranges(), self.get_angles()
-        )
-        
-        if np.isinf(ranges).any():
-            return
-        
+        # Get rid off inf or nan values
+        ranges = np.asarray(self.get_ranges())
+        angles = np.asarray(self.get_angles())
+        if ranges.shape != angles.shape:
+            n = min(len(ranges), len(angles))
+            ranges = ranges[:n]
+            angles = angles[:n]
+        finite_mask = np.isfinite(ranges)
+        if not finite_mask.all():
+            ranges = ranges[finite_mask].tolist()
+            angles = angles[finite_mask].tolist()
+        else:
+            ranges = ranges.tolist()
+            angles = angles.tolist()
+        # If nothing left after clearing data
+        if len(ranges) == 0:
+            gaps = []
+            room_polygon = LineString()
+            path = LineString()
+            waypoints = []
+            return ranges, angles, gaps, room_polygon, path, waypoints
+        # If okay then process data
+        ranges, angles = self.get_shifted_to_min_data(ranges=ranges, angles=angles)
         gaps = self.find_gaps(ranges, angles)
         room_polygon = self.create_room_polygon(gaps, ranges, angles)
-        
         # Choose path generation method
-        if path_type == "perimeter":
-            path = self.perimeter_path(
-                room_polygon, 
-                safety_margin=distance_from_wall,
-                waypoint_spacing=waypoint_spacing
-            )
-        elif path_type == "wall_midpoint":
-            path = self.wall_midpoint_path(
-                room_polygon,
-                safety_margin=distance_from_wall
-            )
-        else:  # default boustrophedon
-            path = self.boustrophedon_path(
-                room_polygon, b_step, b_angle, 
-                safety_margin=distance_from_wall,
-                corner_radius=0.3
-            )
-        
+        path = self.boustrophedon_path(
+            room_polygon, b_step, b_angle, 
+            safety_margin=distance_from_wall,
+            corner_radius=0.3
+        )
         waypoints = path_to_waypoints(
             path=path,
             waypoint_spacing=waypoint_spacing,
             scan_height=scan_height,
             hold_time_seconds=hold_time_seconds
         )
-        
         return ranges, angles, gaps, room_polygon, path, waypoints
     
     def print_full_info(self):

@@ -27,10 +27,10 @@ class QRMissionStatus(Enum):
 class QRMission(Mission):
     """QR code mission for room exploration"""
     FLIGHT_Z = 2  # Flight height for search
-    PATH_WAIT = 2 # Seconds to wait on each waypoint of the roomscan's path
-    B_WALL_DISTANCE = 1.3
-    B_STEP = 1 # Step size for roomscan
-    B_WAYPOINT_DISTANCE = 1 # Distance between roomscan waypoints
+    PATH_WAIT = 1.5 # Seconds to wait on each waypoint of the roomscan's path
+    B_WALL_DISTANCE = 1
+    B_STEP = 0.8 # Step size for roomscan
+    B_WAYPOINT_DISTANCE = 0.5 # Distance between roomscan waypoints
 
     def __init__(self, drone: Drone):
         super().__init__(name="QR Code Mission", drone=drone)
@@ -55,7 +55,7 @@ class QRMission(Mission):
         
         # QR detection
         self.qr_bottom_value = None
-        self.qr_path = []
+        self.qr_path = ['11', '9', '11', '7', '3']
         self.qr_detection_start_time = None
         self.gap_check_start_time = None
         self.gap_check_duration = 4.0
@@ -76,7 +76,7 @@ class QRMission(Mission):
         self.logger.info("Mission QR mission started")
         self._enable_enhanced_detection()
         self._add_takeoff_waypoint()
-        self.status = QRMissionStatus.ROOM_SCAN
+        self.status = QRMissionStatus.FIND_LAND
     
     def on_setpoint_callback(self):
         """Called at 20Hz during mission execution"""
@@ -118,15 +118,7 @@ class QRMission(Mission):
     
     def _process_on_room_scan(self, wp_idx: int):
         """Scan room, detect gaps, and start floor search pattern"""
-        self._save_scan_position()
-        room_data = self.drone.lidar.get_room_data(
-            scan_height=self.FLIGHT_Z,
-            hold_time_seconds=self.PATH_WAIT,
-            distance_from_wall=self.B_WALL_DISTANCE,
-            b_angle = self.scan_yaw_enu - self.drone.imu_sensor.get_yaw_ENU(),
-            b_step=self.B_STEP,
-            waypoint_spacing=self.B_WAYPOINT_DISTANCE
-        )
+        room_data = self._define_short_path()
         if not room_data:
             self._initiate_landing("Room scan failed")
             return
@@ -135,7 +127,7 @@ class QRMission(Mission):
             self._prepare_gap_approach(wp_idx)
         else:
             self.status = QRMissionStatus.QR_FLOOR_SEARCH
-    
+
     def _process_on_qr_floor_search(self, wp_idx: int):
         """Search for QR code on floor during zigzag pattern"""
         if self._is_search_complete(wp_idx):
@@ -171,16 +163,22 @@ class QRMission(Mission):
         """Process finding landing zone"""
         if self.landing_qr_found:
             return
-        
         if self._should_search_for_landing(wp_idx):
             self._search_landing_area()
     
     def _process_on_align_to_land(self, wp_idx: int):
         """Process alignment with landing QR"""
-        # Simplified for now - direct landing
-        self.logger.info("QR centered - landing")
-        self._initiate_final_landing()
-    
+        target_landing_code = ''.join(str(qr) for qr in self.qr_path)
+        if self.drone.camera_down.is_qr_centered(threshold_percent=12.0, target_data=target_landing_code):
+            self.logger.info("Target QR centered - landing")
+            self._initiate_final_landing()
+        else:
+            data = self.drone.camera_down.get_qr_by_data(target_landing_code)
+            if data:
+                _, _, offset = data
+                if offset:
+                    self._add_offset_waypoint(offset_x=offset[0], offset_y=offset[1])
+        
     def _process_on_landing(self, wp_idx: int):
         """Process landing"""
         self.logger.info("Landing sequence complete - calling land service")
@@ -192,6 +190,29 @@ class QRMission(Mission):
         """Save current position for coordinate conversion"""
         self.scan_position = self.drone.loc_pos_sensor.get_position()
         self.scan_yaw_enu = self.drone.imu_sensor.get_yaw_ENU()
+
+    def _define_short_path(self) -> tuple:
+        """Define short path for room explore"""
+        self._save_scan_position()
+        init_angle = self.scan_yaw_enu - self.drone.imu_sensor.get_yaw_ENU()
+        init_angle = (init_angle + 180) % 360 - 180
+        results = [self.drone.lidar.get_room_data(
+            scan_height=self.FLIGHT_Z,
+            hold_time_seconds=self.PATH_WAIT,
+            distance_from_wall=self.B_WALL_DISTANCE,
+            b_angle = angle,
+            b_step=self.B_STEP,
+            waypoint_spacing=self.B_WAYPOINT_DISTANCE
+        ) for angle in [init_angle, init_angle + 90]]
+        min_idx = -1
+        for i, data in enumerate(results):
+            if min_idx == -1:
+                min_idx = i
+            _, _, _, _, _, waypoints = data
+            _, _, _, _, _, min_waypoints = results[min_idx]
+            if len(waypoints) < len(min_waypoints):
+                min_idx = i
+        return results[min_idx]
     
     def _process_room_data(self, room_data: tuple):
         """Process room scan data: gaps and waypoints"""
@@ -301,44 +322,45 @@ class QRMission(Mission):
             self.logger.debug(f"QR detection error: {e}")
 
     def _check_landing_qr(self):
-        """Check for landing QR code"""
+        """Check for landing QR code among all detected QRs"""
         if self.landing_qr_found:
             return
-        
         current_time = time.time()
         if current_time - self.last_land_check < self.land_check_interval:
             return
-        
         self.last_land_check = current_time
-        qr_data, local_offset = self.drone.camera_down.get_qr_with_offset()
         target_landing_code = ''.join(str(qr) for qr in self.qr_path)
-        
-        if qr_data == target_landing_code:
-            self._handle_landing_qr_found(local_offset)
+        all_qrs = self.drone.camera_down.get_all_qr_with_offsets()
+        if not all_qrs:
+            return
+        self.logger.debug(f"Found {len(all_qrs)} QR codes on floor: {[qr[0] for qr in all_qrs]}")
+        for qr_data, local_offset in all_qrs:
+            if qr_data == target_landing_code:
+                self.logger.info(f"Target landing QR '{target_landing_code}' found among {len(all_qrs)} codes!")
+                self._handle_landing_qr_found(local_offset)
+                return
+        if all_qrs:
+            self.logger.debug(f"QRs detected but no match for '{target_landing_code}'")
     
     def _handle_landing_qr_found(self, local_offset):
         """Handle detection of landing QR"""
         self.landing_qr_found = True
         self.logger.info(f'Landing QR found')
-        
         if not local_offset:
             return
-        
         self.logger.info("Aborting current search path, switching to alignment")
         self.waypoints.clear()
-        
+        self.waypoints = []
+        self._add_offset_waypoint(offset_x=local_offset[0], offset_y=local_offset[1])
+        self.status = QRMissionStatus.ALIGN_TO_LAND
+
+    def _add_offset_waypoint(self, offset_x: float, offset_y: float):
         position = self.drone.loc_pos_sensor.get_position()
         global_offset_x, global_offset_y = GlobalLocal.local_to_global_offset(
-            local_offset[0], local_offset[1], self.drone.imu_sensor.get_yaw_ENU()
+            offset_x, offset_y, self.drone.imu_sensor.get_yaw_ENU()
         )
-        
-        # Apply soft coefficient
-        soft_coef = 0.85
-        global_offset_x *= soft_coef
-        global_offset_y *= soft_coef
-        
-        self._log_alignment_info(position, local_offset, global_offset_x, global_offset_y)
-        
+        self.logger.info(f'CURRENT POSITION: {position}, OFFSET: {global_offset_x}, {global_offset_y}')
+        self.logger.info(f'FINAL POSITION: {position.x + global_offset_x}, {position.y + global_offset_y}')
         align_waypoint = WayPoint(
             x=position.x + global_offset_x,
             y=position.y + global_offset_y,
@@ -346,9 +368,7 @@ class QRMission(Mission):
             relative_yaw_deg=0.0,
             hold_time_seconds=2.0
         )
-        
         self.add_waypoint(align_waypoint)
-        self.status = QRMissionStatus.ALIGN_TO_LAND
     
     def _check_floor_qr_detected(self):
         """Check if new QR detected on floor"""
@@ -452,25 +472,17 @@ class QRMission(Mission):
     def _search_landing_area(self):
         """Search area for landing QR"""
         self.logger.info("Searching for landing QR - scanning room")
-        
-        room_scan = self.drone.lidar.get_room_data(
-            scan_height=self.FLIGHT_Z,
-            hold_time_seconds=self.PATH_WAIT,
-            distance_from_wall=self.B_WALL_DISTANCE,
-            b_step=self.B_STEP
-        )
-        
+        room_scan = self._define_short_path()
         if not room_scan:
             return
-        
         distances, angles, scaned_gaps, _, path, waypoints = room_scan
         yaw_enu = self.drone.imu_sensor.get_yaw_ENU()
         position = self.drone.loc_pos_sensor.get_position()
         waypoints = GlobalLocal.convert_waypoints_to_global(
             waypoints=waypoints, yaw_enu_deg=yaw_enu, position_xy=(position.x, position.y)
         )
-        waypoints = self.interpolate_waypoints(waypoints, interpolation_count=2)
-        waypoints = self._define_begin_of_path(path, waypoints)
+        waypoints = self.interpolate_waypoints(waypoints, interpolation_count=1)
+        path, waypoints = self._define_begin_of_path(path, waypoints)
         Thread(
             target=self.drone.lidar.visualize_once,
             args=(distances, angles, scaned_gaps, path, waypoints)
@@ -535,11 +547,13 @@ class QRMission(Mission):
         """Enable enhanced QR detection"""
         self.drone.camera_down.enhance_search = True
         self.drone.camera_down.multidetect = True
+        self.drone.camera.enhance_search = True
     
     def _disable_enhanced_detection(self):
         """Disable enhanced QR detection"""
         self.drone.camera_down.enhance_search = False
         self.drone.camera_down.multidetect = False
+        self.drone.camera.enhance_search = False
     
     def _add_takeoff_waypoint(self):
         """Add initial takeoff waypoint"""
@@ -593,13 +607,6 @@ class QRMission(Mission):
             if waypoint.in_range(other=existing, radius=1.75, axes='xy'):
                 return False
         return True
-    
-    def _log_alignment_info(self, position, local_offset, global_x, global_y):
-        """Log alignment information"""
-        self.logger.info(f"CURRENT POSITION: ({position.x:.2f}, {position.y:.2f}, {position.z:.2f})")
-        self.logger.info(f"LOCAL OFFSET: forward={local_offset[0]:.2f}m, right={local_offset[1]:.2f}m")
-        self.logger.info(f"GLOBAL OFFSET: x={global_x:.2f}m, y={global_y:.2f}m")
-        self.logger.info(f"DRONE YAW: {self.drone.imu_sensor.get_yaw_ENU():.1f}° (ENU)")
 
     # ==================== WAYPOINT UTILITIES ====================
     

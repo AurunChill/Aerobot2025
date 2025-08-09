@@ -26,9 +26,9 @@ class GlobalLocal:
         # Transform local to global
         # In ENU: X is East, Y is North
         # Drone forward aligns with yaw direction
-        global_x = local_forward * cos_yaw - local_right * sin_yaw
-        global_y = local_forward * sin_yaw + local_right * cos_yaw
-        
+        global_x = -(local_forward * cos_yaw - local_right * sin_yaw)
+        global_y = -(local_forward * sin_yaw + local_right * cos_yaw)
+
         return global_x, global_y
     
     @staticmethod
