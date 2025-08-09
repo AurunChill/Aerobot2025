@@ -42,7 +42,7 @@ class MissionController:
         
         # Tolerances for waypoint completion
         self.position_tolerance = 0.8  # meters
-        self.yaw_tolerance = 15.0      # degrees
+        self.yaw_tolerance = 5.0      # degrees
         
         # Create timer for OFFBOARD setpoint publishing (20Hz = 50ms) 
         self.setpoint_timer = self.node.create_timer(0.05, self._setpoint_callback)

@@ -7,7 +7,7 @@ import cv2
 from aerobot_qr_search.drone import Drone
 from aerobot_qr_search.mission_controller import MissionController
 from aerobot_qr_search.missions.qr_mission import QRMission
-
+from aerobot_qr_search.missions.debug_mission import DebugMission
 
 
 class AerobotQrSearch(Node):
@@ -17,6 +17,7 @@ class AerobotQrSearch(Node):
             drone_name=drone_name, 
             node=self
         )
+        # mission = DebugMission(drone=drone)
         mission = QRMission(drone=drone)
         controller = MissionController(drone=drone)
         Timer(5.0, controller.start_mission, [mission, True]).start()

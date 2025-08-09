@@ -9,7 +9,7 @@ class WayPoint:
     x: float
     y: float
     z: float
-    relative_yaw_deg: float
+    relative_yaw_deg: float # ENU coordinate system
     hold_time_seconds: float
 
     def in_range(self, other: "WayPoint", radius: float, axes: str = "xyz") -> bool:
@@ -22,7 +22,23 @@ class WayPoint:
             for a in wanted
         )
     
+    def dist_to(self, x: float, y: float, z: float) -> float:
+        """Return Euclidean distance from this WayPoint to the given (x, y, z)."""
+        dx = self.x - x
+        dy = self.y - y
+        dz = self.z - z
+        return math.sqrt(dx * dx + dy * dy + dz * dz)
+        
+    def __mul__(self, times: int) -> list["WayPoint"]:
+        """Repeat waypoint multiple times"""
+        if not isinstance(times, int):
+            raise TypeError("Multiplication must be integer")
+        if times < 0:
+            raise ValueError("Multiplication must be positive")
+        return [self] * times
+    
     def __repr__(self):
+        """Waypoint representation"""
         return f"WayPoint(x={self.x}, y={self.y}, z={self.z}, relative_yaw_deg={self.relative_yaw_deg}, hold_time_seconds={self.hold_time_seconds})"
     
 def path_to_waypoints(

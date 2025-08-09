@@ -5,7 +5,7 @@ from rclpy.node import Node
 import numpy as np
 import matplotlib.pyplot as plt
 from sensor_msgs.msg import LaserScan
-from shapely.geometry import Polygon, LineString
+from shapely.geometry import Polygon, LineString, MultiPolygon, Point
 from shapely.affinity import rotate
 
 from aerobot_qr_search.mavros_sensors import MavrosSensor
@@ -16,7 +16,6 @@ import math
 import matplotlib.pyplot as plt
 import numpy as np
 from dataclasses import dataclass
-from typing import Tuple, List, Optional
 
 
 @dataclass
@@ -43,7 +42,7 @@ class Gap:
         distance = math.sqrt((center1[0] - center2[0])**2 + (center1[1] - center2[1])**2)
         return distance <= radius
     
-    def find_approach_points(self, dist_from_center: float) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+    def find_approach_points(self, dist_from_center: float) -> tuple[tuple[float, float], tuple[float, float]]:
         """
         Finds two points to approach the gap using circle intersection.
         
@@ -51,7 +50,7 @@ class Gap:
             dist_from_center: desired distance from the gap center to approach points
         
         Returns:
-            Tuple of two points (x, y) for approaching the gap
+            tuple of two points (x, y) for approaching the gap
         
         Raises:
             ValueError: if the circles do not intersect or dist_from_center is too small
@@ -109,7 +108,7 @@ class Gap:
         intersection2_y = p2_y - h * perp_y
         
         # Now correct the distance from the gap center
-        def adjust_point_distance(point_x: float, point_y: float) -> Tuple[float, float]:
+        def adjust_point_distance(point_x: float, point_y: float) -> tuple[float, float]:
             """Corrects the distance of the point from the gap center"""
             # Vector from the gap center to the point
             vec_x = point_x - center_x
@@ -278,25 +277,39 @@ class Lidar(MavrosSensor):
         return poly.buffer(0) if not poly.is_valid else poly
     
     def boustrophedon_path(self,
-            poly: Polygon, step: float, 
-            angle: float = 0.0, safety_margin: float = 1.0
-        ) -> LineString:
-        """Generates boustrophedon path for the room"""
+                        poly: Polygon, 
+                        step: float,
+                        angle: float = 0.0, 
+                        safety_margin: float = 1.0,
+                        corner_radius: float = 0.3) -> LineString:
+        """Generates boustrophedon path with safe corners"""
         # Applying safety margin from the walls
         safe_poly = poly.buffer(-safety_margin)
         if safe_poly.is_empty:
             print(f"Area too small for safety margin {safety_margin}m")
             return LineString()
+        
+        # Additional inner buffer for corner safety
+        corner_safe_poly = poly.buffer(-(safety_margin + corner_radius))
+        if corner_safe_poly.is_empty:
+            corner_safe_poly = safe_poly
+        
         # Rotating for alignment
         rotated = rotate(safe_poly, -angle, origin='centroid', use_radians=False)
+        corner_rotated = rotate(corner_safe_poly, -angle, origin='centroid', use_radians=False)
+        
         minx, miny, maxx, maxy = rotated.bounds
+        
         # Creating scan lines
         path_points = []
         y = miny + step/2
         flip = False
+        prev_end_point = None
+        
         while y <= maxy - step/2:
             line = LineString([(minx - 1, y), (maxx + 1, y)])
             intersection = rotated.intersection(line)
+            
             if not intersection.is_empty:
                 if isinstance(intersection, LineString):
                     coords = list(intersection.coords)
@@ -307,38 +320,188 @@ class Lidar(MavrosSensor):
                     coords = []
                     for seg in segments:
                         coords.extend(list(seg.coords))
+                
                 if flip and coords:
                     coords.reverse()
-                path_points.extend(coords)
-            flip = not flip
+                
+                # Add safe corner transitions
+                if prev_end_point and coords:
+                    start_point = coords[0]
+                    
+                    # Check if direct line crosses outside safe zone
+                    direct_line = LineString([prev_end_point, start_point])
+                    if not corner_rotated.contains(direct_line):
+                        # Add intermediate corner points for safe turn
+                        corner_points = self._create_safe_corner(
+                            prev_end_point, start_point, 
+                            corner_rotated, corner_radius
+                        )
+                        path_points.extend(corner_points)
+                    else:
+                        # Direct connection is safe
+                        path_points.append(start_point)
+                
+                # Add line points
+                if coords:
+                    if not path_points:  # First line
+                        path_points.extend(coords)
+                    else:
+                        path_points.extend(coords[1:])  # Skip first point (already added)
+                    
+                    prev_end_point = coords[-1]
+                
+                flip = not flip
+            
             y += step
-        # Creating path
+        
+        # Creating path and rotating back
         if len(path_points) > 1:
             path = LineString(path_points)
             return rotate(path, angle, origin=safe_poly.centroid, use_radians=False)
+        
         return LineString()
-    
+
+    def _create_safe_corner(self, start: tuple, end: tuple, 
+                            safe_poly: Polygon, radius: float) -> list:
+        """Create safe corner transition points"""
+        corner_points = []
+        
+        # Calculate corner position
+        sx, sy = start
+        ex, ey = end
+        
+        # Add intermediate point at safe distance from corner
+        # Option 1: L-shaped turn
+        if abs(ex - sx) > radius and abs(ey - sy) > radius:
+            # Horizontal then vertical
+            mid_point1 = (ex, sy)
+            # Check if this point is safe
+            if safe_poly.contains(Point(mid_point1)):
+                corner_points.append(mid_point1)
+            else:
+                # Try vertical then horizontal
+                mid_point2 = (sx, ey)
+                if safe_poly.contains(Point(mid_point2)):
+                    corner_points.append(mid_point2)
+                else:
+                    # Add both for smoother turn
+                    offset_x = radius if ex > sx else -radius
+                    offset_y = radius if ey > sy else -radius
+                    corner_points.append((sx + offset_x, sy))
+                    corner_points.append((sx + offset_x, sy + offset_y))
+                    corner_points.append((ex, sy + offset_y))
+        
+        corner_points.append(end)
+        return corner_points
+
+    def perimeter_path(self,
+                    poly: Polygon,
+                    safety_margin: float = 1.0,
+                    waypoint_spacing: float = 0.5,
+                    clockwise: bool = True) -> LineString:
+        """Generate path along room perimeter with safety margin"""
+        # Create inner boundary at safe distance from walls
+        safe_poly = poly.buffer(-safety_margin)
+        if safe_poly.is_empty:
+            print(f"Area too small for safety margin {safety_margin}m")
+            return LineString()
+        
+        # Get exterior coordinates
+        if isinstance(safe_poly, MultiPolygon):
+            # Take largest polygon
+            safe_poly = max(safe_poly.geoms, key=lambda p: p.area)
+        
+        coords = list(safe_poly.exterior.coords)
+        
+        # Remove duplicate closing point
+        if coords[0] == coords[-1]:
+            coords = coords[:-1]
+        
+        # Reverse if counterclockwise requested
+        if not clockwise:
+            coords.reverse()
+        
+        # Close the loop
+        coords.append(coords[0])
+        
+        # Create path with interpolated points for smooth movement
+        path_points = []
+        for i in range(len(coords) - 1):
+            p1 = coords[i]
+            p2 = coords[i + 1]
+            
+            # Calculate distance between points
+            dist = Point(p1).distance(Point(p2))
+            
+            if dist > waypoint_spacing:
+                # Interpolate points
+                num_points = int(dist / waypoint_spacing)
+                for j in range(num_points):
+                    t = j / num_points
+                    x = p1[0] + (p2[0] - p1[0]) * t
+                    y = p1[1] + (p2[1] - p1[1]) * t
+                    path_points.append((x, y))
+            else:
+                path_points.append(p1)
+        
+        # Add last point
+        if path_points:
+            path_points.append(coords[-1])
+        
+        return LineString(path_points) if len(path_points) > 1 else LineString()
+
+    # Updated get_room_data method
     def get_room_data(self,
-            waypoint_spacing: float = 0.5,
-            scan_height: float = 1.5,
-            distance_from_wall: float = 1,
-            hold_time_seconds: float = 1,
-            b_step: float = 0.8,
-            b_angle: float = 0.0
-        ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString, list[tuple[float, float]]]:
+                    waypoint_spacing: float = 0.5,
+                    scan_height: float = 1.5,
+                    distance_from_wall: float = 1,
+                    hold_time_seconds: float = 1,
+                    b_step: float = 0.8,
+                    b_angle: float = 0.0,
+                    path_type: str = "boustrophedon") -> tuple:
+        """
+        Generate room data with different path types
+        path_type: "boustrophedon", "perimeter", "wall_midpoint"
+        """
         if np.isinf(self.get_ranges()).any():
             return
-        ranges, angles = self.get_shifted_to_min_data(self.get_ranges(), self.get_angles())
+        
+        ranges, angles = self.get_shifted_to_min_data(
+            self.get_ranges(), self.get_angles()
+        )
+        
         if np.isinf(ranges).any():
             return
+        
         gaps = self.find_gaps(ranges, angles)
         room_polygon = self.create_room_polygon(gaps, ranges, angles)
-        path = self.boustrophedon_path(room_polygon, b_step, b_angle, safety_margin=distance_from_wall)
+        
+        # Choose path generation method
+        if path_type == "perimeter":
+            path = self.perimeter_path(
+                room_polygon, 
+                safety_margin=distance_from_wall,
+                waypoint_spacing=waypoint_spacing
+            )
+        elif path_type == "wall_midpoint":
+            path = self.wall_midpoint_path(
+                room_polygon,
+                safety_margin=distance_from_wall
+            )
+        else:  # default boustrophedon
+            path = self.boustrophedon_path(
+                room_polygon, b_step, b_angle, 
+                safety_margin=distance_from_wall,
+                corner_radius=0.3
+            )
+        
         waypoints = path_to_waypoints(
             path=path,
-            waypoint_spacing=waypoint_spacing, scan_height=scan_height,
+            waypoint_spacing=waypoint_spacing,
+            scan_height=scan_height,
             hold_time_seconds=hold_time_seconds
         )
+        
         return ranges, angles, gaps, room_polygon, path, waypoints
     
     def print_full_info(self):
