@@ -187,16 +187,6 @@ class Lidar(MavrosSensor):
         shifted_angles = angles[min_idx:] + angles[:min_idx]
         return shifted_ranges, shifted_angles
     
-    def get_cartesian_points(self) -> list[tuple[float, float]]:
-        """
-        Converts polar scan (range, angle) to Cartesian (x, y) coordinates in the LiDAR frame.
-        """
-        return [(r * math.cos(theta), r * math.sin(theta)) for r, theta in zip(self.get_ranges(), self.get_angles())]
-    
-    def convert_to_cartesian(self, scan: list[tuple[float, float]]) -> list[tuple[float, float]]:
-        """Converts polar scan (range, angle) to Cartesian (x, y) coordinates"""
-        return [(r * math.cos(theta), r * math.sin(theta)) for r, theta in scan]
-    
     def find_gaps(
         self, ranges: list[float] = None, angles: list[float] = None,
         deep_threshold: float = 2.0, min_gap_width: float = 0.5, max_gap_width: float = 2.5
@@ -664,7 +654,3 @@ class Lidar(MavrosSensor):
     
     def subscribe_callback(self, data: LaserScan):
         self.data = data
-        # room_data = self.get_room_data()
-        # if room_data:
-        #     ranges, angles, gaps, _, path, waypoints = room_data
-        #     self.visualize(distances=ranges, angles=angles, gaps=gaps, path=path, waypoints=waypoints)

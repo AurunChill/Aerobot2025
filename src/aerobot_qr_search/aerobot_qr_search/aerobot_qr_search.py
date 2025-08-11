@@ -17,10 +17,10 @@ class AerobotQrSearch(Node):
             drone_name=drone_name, 
             node=self
         )
-        # mission = DebugMission(drone=drone)
-        mission = QRMission(drone=drone)
+        mission = DebugMission(drone=drone)
+        # mission = QRMission(drone=drone)
         controller = MissionController(drone=drone)
-        Timer(5.0, controller.start_mission, [mission, True]).start()
+        Timer(3.0, controller.start_mission, [mission, True]).start()
 
 
 def main(args=None):

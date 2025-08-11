@@ -1,6 +1,8 @@
 import math
 from typing import Tuple
 
+import numpy as np
+
 from aerobot_qr_search.waypoints import WayPoint
 
 
@@ -75,15 +77,12 @@ class GlobalLocal:
         yaw_rad = math.radians(yaw_enu_deg)
         cos_yaw = math.cos(yaw_rad)
         sin_yaw = math.sin(yaw_rad)
-        
         # Translate to origin
         dx = global_x - origin_x
         dy = global_y - origin_y
-        
         # Rotate to local frame
         local_x = dx * cos_yaw + dy * sin_yaw
         local_y = -dx * sin_yaw + dy * cos_yaw
-        
         return local_x, local_y
 
     @staticmethod
@@ -114,3 +113,14 @@ class GlobalLocal:
                 )
             )
         return global_wps
+    
+    @staticmethod
+    def get_cartesian_points(ranges: list[float], angles: list[float]) -> np.ndarray:
+        """
+        Converts polar scan (range, angle) to Cartesian (x, y) coordinates in the LiDAR frame.
+        Returns NumPy array of shape (N, 2).
+        """
+        points = [(r * math.cos(theta), r * math.sin(theta)) for r, theta in zip(ranges, angles)]
+        return np.array(points, dtype=float)
+
+    

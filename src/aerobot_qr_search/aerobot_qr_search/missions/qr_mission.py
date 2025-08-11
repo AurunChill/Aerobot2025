@@ -9,7 +9,8 @@ from aerobot_qr_search.missions.missions import Mission
 from aerobot_qr_search.drone import Drone
 from aerobot_qr_search.waypoints import WayPoint
 from aerobot_qr_search.mavros_lidar import Gap
-from aerobot_qr_search.missions.global_local import GlobalLocal
+from aerobot_qr_search.global_local import GlobalLocal
+from aerobot_qr_search.pathfinder import VoronoiPlanner
 
 
 class QRMissionStatus(Enum):
@@ -28,7 +29,7 @@ class QRMission(Mission):
     """QR code mission for room exploration"""
     FLIGHT_Z = 2  # Flight height for search
     PATH_WAIT = 1.5 # Seconds to wait on each waypoint of the roomscan's path
-    B_WALL_DISTANCE = 0.6
+    B_WALL_DISTANCE = 0.7
     B_STEP = 0.8 # Step size for roomscan
     B_WAYPOINT_DISTANCE = 0.5 # Distance between roomscan waypoints
 
@@ -77,7 +78,7 @@ class QRMission(Mission):
         self.logger.info("Mission QR mission started")
         self._enable_enhanced_detection()
         self._add_takeoff_waypoint()
-        self.status = QRMissionStatus.ROOM_SCAN
+        # self.status = QRMissionStatus.ROOM_SCAN
     
     def on_setpoint_callback(self):
         """Called at 20Hz during mission execution"""
@@ -108,7 +109,7 @@ class QRMission(Mission):
             case _:
                 self.logger.error(f"Unknown status: {self.status}")
         
-        self.logger.info(f"Current status: {self.status.name}")
+        # self.logger.info(f"Current status: {self.status.name}")
     
     def on_mission_complete(self):
         """Called when mission completes"""
@@ -381,7 +382,7 @@ class QRMission(Mission):
             y=position.y + global_offset_y,
             z=self.FLIGHT_Z,
             relative_yaw_deg=0.0,
-            hold_time_seconds=2.0
+            hold_time_seconds=1.0
         )
         self.add_waypoint(align_waypoint)
     
@@ -480,7 +481,7 @@ class QRMission(Mission):
         self.add_waypoint(through_gap_wp)
         stabilization_wp = WayPoint(
             x=through_gap_wp.x, y=through_gap_wp.y, z=through_gap_wp.z,
-            relative_yaw_deg=0, hold_time_seconds=3.0  
+            relative_yaw_deg=0, hold_time_seconds=1.0  
         )
         self.add_waypoint(stabilization_wp)
         self.status = QRMissionStatus.MOVE_THROUGH_GAP
@@ -695,7 +696,7 @@ class QRMission(Mission):
             approach_waypoint,
             WayPoint(
                 x=farther_point[0], y=farther_point[1], z=self.FLIGHT_Z,
-                relative_yaw_deg=0.0, hold_time_seconds=2.0
+                relative_yaw_deg=0.0, hold_time_seconds=1.0
             )
         )
         
@@ -726,29 +727,49 @@ class QRMission(Mission):
             y=target_point[1],
             z=self.FLIGHT_Z,
             relative_yaw_deg=drone_angle - doorway_angle,
-            hold_time_seconds=4.0
+            hold_time_seconds=1.0
         )
     
     def _create_safe_path_to_last(self, waypoints: list[WayPoint], hold_time: float = 1) -> list[WayPoint]:
         """Create safe path by averaging waypoint pairs"""
         if not waypoints:
             return []
-        
-        safe_path = []
-        for i in range(0, len(waypoints) - 1, 2):
-            if i + 1 < len(waypoints):
-                wp1 = waypoints[i]
-                wp2 = waypoints[i + 1]
-                mid_wp = WayPoint(
-                    x=(wp1.x + wp2.x) / 2,
-                    y=(wp1.y + wp2.y) / 2,
-                    z=(wp1.z + wp2.z) / 2,
-                    relative_yaw_deg=0.0,
-                    hold_time_seconds=hold_time
-                )
-                safe_path.append(mid_wp)
-        
-        return safe_path
+        planner = VoronoiPlanner(
+            obstacle_points=waypoints, 
+            safety_margin=self.B_WALL_DISTANCE,
+            sample_step=5
+        )
+        current_position = self.drone.loc_pos_sensor.get_position()
+        start_waypoint = WayPoint(
+            x=current_position.x,
+            y=current_position.y,
+            z=current_position.z,
+            relative_yaw_deg=0.0,
+            hold_time_seconds=0
+        )
+        path, safe_waypoints = planner.find_path(
+            start=start_waypoint,
+            goal=waypoints[-1],
+            num_waypoints=5
+        )
+        if path and safe_waypoints:
+            planner.visualize_path_threaded(path=path, waypoints=safe_waypoints)
+        else:
+            self.logger.error("Failed to find safe path using Voronoi planner. Using default path.")
+            safe_waypoints = []
+            for i in range(0, len(waypoints) - 1, 2):
+                if i + 1 < len(waypoints):
+                    wp1 = waypoints[i]
+                    wp2 = waypoints[i + 1]
+                    mid_wp = WayPoint(
+                        x=(wp1.x + wp2.x) / 2,
+                        y=(wp1.y + wp2.y) / 2,
+                        z=(wp1.z + wp2.z) / 2,
+                        relative_yaw_deg=0.0,
+                        hold_time_seconds=hold_time
+                    )
+                    safe_waypoints.append(mid_wp)
+        return safe_waypoints
     
     def interpolate_waypoints(self, waypoints: list[WayPoint], interpolation_count: int = 2) -> list[WayPoint]:
         """Add intermediate waypoints between even pairs"""
@@ -759,12 +780,12 @@ class QRMission(Mission):
         
         for i in range(0, len(waypoints) - 1, 2):
             wp1 = waypoints[i]
-            wp1.hold_time_seconds = 2.0
+            wp1.hold_time_seconds = 1.0
             interpolated.append(wp1)
             
             if i + 1 < len(waypoints):
                 wp2 = waypoints[i + 1]
-                wp2.hold_time_seconds = 2.0
+                wp2.hold_time_seconds = 1.0
                 
                 for j in range(1, interpolation_count + 1):
                     t = j / (interpolation_count + 1)
@@ -773,7 +794,7 @@ class QRMission(Mission):
                         y=wp1.y + (wp2.y - wp1.y) * t,
                         z=wp1.z + (wp2.z - wp1.z) * t,
                         relative_yaw_deg=0.0,
-                        hold_time_seconds=2.0
+                        hold_time_seconds=1.0
                     )
                     interpolated.append(inter_wp)
                 
@@ -781,7 +802,7 @@ class QRMission(Mission):
         
         if len(waypoints) % 2 == 1:
             last_wp = waypoints[-1]
-            last_wp.hold_time_seconds = 2.0
+            last_wp.hold_time_seconds = 1.0
             interpolated.append(last_wp)
         
         return interpolated
