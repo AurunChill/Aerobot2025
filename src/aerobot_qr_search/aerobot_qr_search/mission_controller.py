@@ -48,7 +48,7 @@ class MissionController:
         self.setpoint_timer = self.node.create_timer(0.05, self._setpoint_callback)
         self.logger.info("Generic MissionController initialized")
 
-    def start_mission(self, mission: Mission, use_cams: bool = True):
+    def start_mission(self, mission: Mission):
         """Start specified mission object"""
         if self.status == MissionStatus.ACTIVE:
             self.logger.warning("Mission already active!")
@@ -65,8 +65,6 @@ class MissionController:
         self.logger.info(f"Initial yaw recorded: {self.initial_yaw:.1f}° (NED system)")
         
         # Mission-specific startup
-        if use_cams:
-            self.start_cams()
         mission.on_mission_start()
         
         # Start mission sequence
@@ -75,18 +73,6 @@ class MissionController:
         
         return True
     
-    def start_cams(self):
-        """Start camera visualization"""
-        self.drone.camera.start_camera_visualization(window_name='Camera Feed', size=(640, 480))
-        self.drone.camera_down.start_camera_visualization(window_name='Camera Down Feed', size=(640, 480))
-
-    def stop_cams(self):
-        """Stop camera visualization"""
-        if self.drone.camera.visualizing:
-            self.drone.camera.stop_camera_visualization()
-        if self.drone.camera_down.visualizing:
-            self.drone.camera_down.stop_camera_visualization()
-    
     def stop_mission(self):
         """Stop current mission and hover"""
         self.logger.info("Stopping mission...")
@@ -94,7 +80,6 @@ class MissionController:
         self.drone.velocity_sp.hover()
         if self.current_mission:
             self.current_mission.on_mission_complete()
-        self.stop_cams()
     
     def emergency_stop(self):
         """Emergency stop - immediate hover"""
@@ -103,7 +88,6 @@ class MissionController:
         self.drone.velocity_sp.emergency_stop()
         if self.current_mission:
             self.current_mission.on_mission_complete()
-        self.stop_cams()
     
     def _ned_to_enu_yaw(self, yaw_ned_deg: float) -> float:
         """
@@ -165,6 +149,8 @@ class MissionController:
             
             # Wait for mission completion
             while (self.status == MissionStatus.ACTIVE):
+                if hasattr(self.current_mission, 'status') and self.current_mission.status is None:
+                    self.status = MissionStatus.COMPLETED
                 time.sleep(1)
             
             # Mission completed
@@ -190,6 +176,10 @@ class MissionController:
     def _execute_current_waypoint(self):
         """Execute current waypoint and check completion using sensor data"""
         if not self.current_mission:
+            return
+        if hasattr(self.current_mission, 'status') and self.current_mission.status is None:
+            self.logger.info("Mission signaled completion")
+            self.status = MissionStatus.COMPLETED
             return
         waypoints = self.current_mission.waypoints
         if not waypoints:

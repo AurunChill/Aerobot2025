@@ -7,6 +7,10 @@ Provides path planning and visualization for drone navigation.
 import math
 import heapq
 import threading
+from multiprocessing import Process
+import time
+import os
+from typing import List, Tuple, Optional, Dict, Union
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -20,71 +24,61 @@ class VoronoiPlanner:
     Voronoi-based path planner that finds safe paths avoiding obstacles.
     Uses Voronoi diagram to maximize clearance from walls.
     """
-    
-    def __init__(self, 
-                 obstacle_points: np.ndarray, 
+
+    def __init__(self,
+                 obstacle_points: List[Tuple[float, float]],
                  safety_margin: float = 1.0,
                  sample_step: int = 3) -> None:
         """
         Initialize Voronoi planner with obstacle points.
-        
+
         Args:
-            obstacle_points: Nx2 array of lidar wall points in Cartesian coordinates
+            obstacle_points: list of (x, y) lidar wall points in Cartesian coordinates
             safety_margin: Minimum distance from any obstacle for vertices/edges to be valid (meters)
             sample_step: Sampling step for KD-tree queries (use every sample_step-th point)
-        
+
         Raises:
             ValueError: If no obstacle points provided
         """
-        self.obs = obstacle_points
-        if len(self.obs) == 0:
+        self.obs = np.asarray(obstacle_points, dtype=float)
+        if self.obs.size == 0:
             raise ValueError("No obstacle points provided")
-        self.sample_obs = self.obs[::sample_step]
+        # sample for KDTree to speed up nearest-neighbor checks
+        self.sample_obs = self.obs[::max(1, sample_step)]
         self.kdtree = KDTree(self.sample_obs)
-        self.margin = safety_margin
-        self.graph_cache: dict[tuple[float, float], list[tuple[float, float]]] = None
-    
-    def vertex_safe(self, v: tuple[float, float]) -> bool:
-        """
-        Check if vertex is at safe distance from obstacles.
-        
-        Args:
-            v: Vertex coordinates (x, y)
-            
-        Returns:
-            True if vertex is at least safety_margin away from nearest obstacle
-        """
+        self.margin = float(safety_margin)
+        # cache graph for repeated calls (invalidated if obs change externally)
+        self.graph_cache: Optional[Dict[Tuple[float, float], List[Tuple[float, float]]]] = None
+
+    # -----------------------
+    # Safety checks
+    # -----------------------
+    def vertex_safe(self, v: Tuple[float, float]) -> bool:
+        """Return True if vertex v is at least margin away from nearest obstacle."""
         dist, _ = self.kdtree.query(np.array(v))
         return dist >= self.margin
-    
-    def edge_safe(self, v1: tuple[float, float], v2: tuple[float, float]) -> bool:
+
+    def edge_safe(self, v1: Tuple[float, float], v2: Tuple[float, float]) -> bool:
         """
-        Check if edge between two vertices is safe.
-        
-        Args:
-            v1: First vertex coordinates (x, y)
-            v2: Second vertex coordinates (x, y)
-            
-        Returns:
-            True if edge midpoint is at safe distance from obstacles
+        Very simple edge safety: check mid-point clearance.
+        (Could be extended to check multiple points along edge)
         """
         mid = ((v1[0] + v2[0]) / 2.0, (v1[1] + v2[1]) / 2.0)
         dist, _ = self.kdtree.query(np.array(mid))
         return dist >= self.margin
-    
-    def build_graph(self) -> dict[tuple[float, float], list[tuple[float, float]]]:
+
+    # -----------------------
+    # Graph construction
+    # -----------------------
+    def build_graph(self) -> Dict[Tuple[float, float], List[Tuple[float, float]]]:
         """
         Build navigation graph from Voronoi diagram edges.
         Only includes edges that maintain safety margin from obstacles.
-        
-        Returns:
-            dictionary mapping vertices to their connected neighbors
         """
-        # Use cached graph if available
         if self.graph_cache is not None:
             return self.graph_cache
-            
-        # Add bounding box to avoid infinite Voronoi regions
+
+        # bounding box to avoid infinite regions
         pad = 20.0
         min_x, min_y = np.min(self.obs, axis=0) - pad
         max_x, max_y = np.max(self.obs, axis=0) + pad
@@ -93,327 +87,200 @@ class VoronoiPlanner:
             (min_x, (min_y + max_y) / 2), (max_x, (min_y + max_y) / 2),
             ((min_x + max_x) / 2, min_y), ((min_x + max_x) / 2, max_y)
         ]
-        pts = np.vstack([self.obs, bbox_pts])
+        pts = np.vstack([self.obs, np.asarray(bbox_pts)])
         vor = Voronoi(pts)
-        
-        graph = {}
-        for (v1_idx, v2_idx) in vor.ridge_vertices:
+
+        graph: Dict[Tuple[float, float], List[Tuple[float, float]]] = {}
+        for ridge in vor.ridge_vertices:
+            if len(ridge) != 2:
+                continue
+            v1_idx, v2_idx = ridge
             if v1_idx == -1 or v2_idx == -1:
                 continue
             v1 = tuple(vor.vertices[v1_idx])
             v2 = tuple(vor.vertices[v2_idx])
-            # Check if both vertices and edge are safe
+
+            # safety checks
             if not self.vertex_safe(v1) or not self.vertex_safe(v2):
                 continue
             if not self.edge_safe(v1, v2):
                 continue
-            # Add bidirectional edge
+
             graph.setdefault(v1, []).append(v2)
             graph.setdefault(v2, []).append(v1)
-            
+
         self.graph_cache = graph
         return graph
-    
-    @staticmethod
-    def euclid(a: tuple[float, float], b: tuple[float, float]) -> float:
+
+    def interpolate_waypoints(self,
+        start_wp: WayPoint,
+        goal_wp: WayPoint,
+        path: List[Tuple[float, float]],
+    ) -> List[WayPoint]:
         """
-        Calculate Euclidean distance between two points.
-        
-        Args:
-            a: First point (x, y)
-            b: Second point (x, y)
-            
-        Returns:
-            Euclidean distance
+        Choose a minimal set of waypoints from path.
+        Keep start_wp and goal_wp exactly, add vertices where direction changes (corners),
+        and compress smooth arcs into (start, mid, end).
+        num_waypoints is ignored (kept for API compatibility).
         """
-        return math.hypot(a[0] - b[0], a[1] - b[1])
-    
-    def interpolate_waypoints(self, 
-                            path: list[tuple[float, float]], 
-                            num_waypoints: int,
-                            z: float = 2.0,
-                            hold_time: float = 1.5) -> list[WayPoint]:
-        """
-        Interpolate path to create evenly spaced waypoints.
-        
-        Args:
-            path: list of (x, y) coordinates forming the path
-            num_waypoints: Number of waypoints to generate (minimum 2)
-            z: Altitude for all waypoints
-            hold_time: Hold time at each waypoint in seconds
-            
-        Returns:
-            list of evenly spaced waypoints along the path
-        """
-        if not path or num_waypoints < 2:
-            return []
-            
-        if num_waypoints == 2:
-            return [
-                WayPoint(x=path[0][0], y=path[0][1], z=z, relative_yaw_deg=0.0, hold_time_seconds=hold_time),
-                WayPoint(x=path[-1][0], y=path[-1][1], z=z, relative_yaw_deg=0.0, hold_time_seconds=hold_time)
-            ]
-        
-        # Calculate total path length
-        total_length = 0.0
-        segment_lengths = []
-        for i in range(len(path) - 1):
-            length = self.euclid(path[i], path[i + 1])
-            segment_lengths.append(length)
-            total_length += length
-            
-        if total_length == 0:
-            return [WayPoint(x=path[0][0], y=path[0][1], z=z, relative_yaw_deg=0.0, hold_time_seconds=hold_time)] * num_waypoints
-        
-        # Calculate spacing between waypoints
-        spacing = total_length / (num_waypoints - 1)
-        waypoints = []
-        segment_idx = 0
-        segment_start_dist = 0.0
-        
-        for i in range(num_waypoints):
-            target_dist = i * spacing
-            
-            # Find which segment contains this distance
-            while segment_idx < len(segment_lengths) - 1 and segment_start_dist + segment_lengths[segment_idx] < target_dist:
-                segment_start_dist += segment_lengths[segment_idx]
-                segment_idx += 1
-            
-            # Interpolate within segment
-            if segment_idx < len(segment_lengths):
-                segment_progress = (target_dist - segment_start_dist) / max(segment_lengths[segment_idx], 0.001)
-                segment_progress = max(0.0, min(1.0, segment_progress))
-                p1 = path[segment_idx]
-                p2 = path[segment_idx + 1]
-                x = p1[0] + (p2[0] - p1[0]) * segment_progress
-                y = p1[1] + (p2[1] - p1[1]) * segment_progress
+        if not path or len(path) < 2:
+            return [start_wp, goal_wp]
+        # thresholds (tweak if needed)
+        corner_deg_threshold = 20.0   # angle >= -> explicit corner
+        small_turn_deg = 8.0          # small turn considered part of arc
+        arc_total_deg = 60.0          # accumulated turn to mark an arc
+        arc_min_points = 4            # min points in arc sequence
+        def unit(vx, vy):
+            n = math.hypot(vx, vy)
+            return (vx / n, vy / n) if n > 0 else (0.0, 0.0)
+        def signed_angle(u, v):
+            # signed angle (radians) from u to v
+            cross = u[0] * v[1] - u[1] * v[0]
+            dot = u[0] * v[0] + u[1] * v[1]
+            return math.atan2(cross, dot)
+        n = len(path)
+        # directions between consecutive points
+        dirs = []
+        for i in range(n - 1):
+            dx = path[i + 1][0] - path[i][0]
+            dy = path[i + 1][1] - path[i][1]
+            dirs.append(unit(dx, dy))
+        # compute signed angles (degrees) at interior vertices
+        angles = [0.0] * n
+        for i in range(1, n - 1):
+            a = signed_angle(dirs[i - 1], dirs[i])
+            angles[i] = math.degrees(a)
+        keep = set([0, n - 1])  # indices into path to keep
+        i = 1
+        while i < n - 1:
+            ang = angles[i]
+            absang = abs(ang)
+            if absang >= corner_deg_threshold:
+                # explicit corner
+                keep.add(i)
+                i += 1
+                continue
+            # attempt to accumulate small same-sign turns as an arc
+            sign = 1 if ang > 0 else (-1 if ang < 0 else 0)
+            if sign == 0 or absang > small_turn_deg:
+                i += 1
+                continue
+
+            arc_start = i
+            cumulative = ang
+            j = i + 1
+            while j < n - 1:
+                a_j = angles[j]
+                if a_j * sign <= 0 or abs(a_j) > small_turn_deg:
+                    break
+                cumulative += a_j
+                j += 1
+
+            arc_len = j - arc_start
+            if abs(cumulative) >= arc_total_deg and arc_len + 1 >= arc_min_points:
+                # mark arc: include start, middle, end indices of the arc segment
+                s_idx = max(0, arc_start - 1)
+                e_idx = min(n - 1, j)
+                mid_idx = (s_idx + e_idx) // 2
+                keep.update([s_idx, mid_idx, e_idx])
+                i = j
             else:
-                x, y = path[-1]
-                
-            waypoints.append(WayPoint(
-                x=x, y=y, z=z,
-                relative_yaw_deg=0.0,
-                hold_time_seconds=hold_time
-            ))
-            
-        return waypoints
-    
-    def find_path(self, 
-                  start: tuple[float, float], 
-                  goal: tuple[float, float],
-                  num_waypoints: int = 10,
-                  z: float = 2.0,
-                  hold_time: float = 1.5) -> tuple[list[tuple[float, float]], list[WayPoint]]:
+                i += 1
+        ordered = sorted(k for k in keep if 0 <= k < n)
+        # build WayPoint list preserving start_wp and goal_wp exactly
+        waypoints: List[WayPoint] = []
+        for idx in ordered:
+            x, y = path[idx]
+            if idx == 0:
+                continue
+            elif idx == n - 1:
+                waypoints.append(goal_wp)
+            else:
+                waypoints.append(WayPoint(x=x, y=y, z=goal_wp.z,
+                                        relative_yaw_deg=0.0, hold_time_seconds=0.0))
+        # remove near-duplicates
+        cleaned: List[WayPoint] = []
+        last_xy = None
+        for wp in waypoints:
+            cur = (round(wp.x, 6), round(wp.y, 6))
+            if cur == last_xy:
+                continue
+            cleaned.append(wp)
+            last_xy = cur
+        # ensure start and goal are present exactly
+        if not cleaned or cleaned[0] is not start_wp:
+            cleaned.insert(0, start_wp)
+        if cleaned[-1] is not goal_wp:
+            cleaned.append(goal_wp)
+        return cleaned
+
+    def find_path(self, start: WayPoint, goal: WayPoint) -> Tuple[Optional[List[Tuple[float, float]]], Optional[List[WayPoint]]]:
         """
-        Find shortest safe path from start to goal using A* on Voronoi graph.
-        
-        Args:
-            start: Start position (x, y)
-            goal: Goal position (x, y)
-            num_waypoints: Number of waypoints to generate along path
-            z: Altitude for waypoints
-            hold_time: Hold time at each waypoint
-            
-        Returns:
-            tuple of (path, waypoints) where:
-                - path: list of (x, y) coordinates or None if no path found
-                - waypoints: list of WayPoint objects or None if no path found
+        Find path using A* on Voronoi graph.
+        start and goal MUST be WayPoint instances.
+        Returns (coords_list, waypoint_list) or (None, None).
         """
+        if not isinstance(start, WayPoint) or not isinstance(goal, WayPoint):
+            raise TypeError("start and goal must be WayPoint instances")
+
+        # local euclidean distance
+        def euclid(a: Tuple[float, float], b: Tuple[float, float]) -> float:
+            return math.hypot(a[0] - b[0], a[1] - b[1])
+
+        start_coord = (float(start.x), float(start.y))
+        goal_coord = (float(goal.x), float(goal.y))
+
         graph = self.build_graph()
         if not graph:
             return None, None
-        
+
         vertices = list(graph.keys())
-        # Find nearest graph vertices to start and goal
-        start_node = min(vertices, key=lambda v: self.euclid(v, start))
-        goal_node = min(vertices, key=lambda v: self.euclid(v, goal))
-        
-        # Check if nodes are reasonably close to requested points
-        if self.euclid(start_node, start) > 30.0 or self.euclid(goal_node, goal) > 30.0:
+        if not vertices:
             return None, None
-        
-        # A* search
+
+        # find nearest Voronoi vertices to start/goal
+        try:
+            start_node = min(vertices, key=lambda v: euclid(v, start_coord))
+            goal_node = min(vertices, key=lambda v: euclid(v, goal_coord))
+        except Exception:
+            return None, None
+
+        # quick reject if nearest vertices are too far (heuristic)
+        if euclid(start_node, start_coord) > 30.0 or euclid(goal_node, goal_coord) > 30.0:
+            return None, None
+
+        # A* search: frontier stores (priority, current_vertex, path_vertices_list)
         frontier = [(0.0, start_node, [start_node])]
         visited = set()
-        
+
         while frontier:
-            cost, current, path = heapq.heappop(frontier)
+            priority, current, path = heapq.heappop(frontier)
+
             if current == goal_node:
-                # Found path - add actual start and goal
-                full_path = [start] + path + [goal]
-                waypoints = self.interpolate_waypoints(full_path, num_waypoints, z, hold_time)
+                # assemble final coordinates and adaptive waypoints
+                full_path = [start_coord] + path + [goal_coord]
+                waypoints = self.interpolate_waypoints(start_wp=start, goal_wp=goal, path=full_path)
                 return full_path, waypoints
-                
+
             if current in visited:
                 continue
             visited.add(current)
-            
+
             for neighbor in graph.get(current, []):
                 if neighbor in visited:
                     continue
-                new_cost = cost + self.euclid(current, neighbor)
-                priority = new_cost + self.euclid(neighbor, goal_node)
-                heapq.heappush(frontier, (priority, neighbor, path + [neighbor]))
-        
+                g_cost = priority - euclid(current, start_node) + euclid(current, neighbor) if False else None
+                # compute g (actual) properly: derive g from path
+                # cost-so-far = sum of edge lengths along 'path'
+                cost_so_far = 0.0
+                for i in range(len(path) - 1):
+                    cost_so_far += euclid(path[i], path[i + 1])
+                # add last segment from current to neighbor
+                cost_so_far += euclid(current, neighbor)
+                # priority = g + h (h = euclid(neighbor, goal_node))
+                new_priority = cost_so_far + euclid(neighbor, goal_node)
+                heapq.heappush(frontier, (new_priority, neighbor, path + [neighbor]))
+
+        # no path found
         return None, None
-    
-    def visualize_path(self,
-                      path: list[tuple[float, float]] = None,
-                      waypoints: list[WayPoint] = None,
-                      title: str = "Voronoi Path Planning",
-                      show_graph: bool = True,
-                      block: bool = True) -> None:
-        """
-        Visualize the path and Voronoi graph.
-        
-        Args:
-            path: Path as list of (x, y) coordinates
-            waypoints: list of waypoints to display
-            title: Plot title
-            show_graph: Whether to show Voronoi graph edges
-            block: Whether to block execution until window is closed
-        """
-        fig, ax = plt.subplots(figsize=(10, 10))
-        ax.set_title(f"{title} (Safety Margin: {self.margin}m)")
-        
-        # Plot obstacles
-        ax.scatter(self.obs[:, 0], self.obs[:, 1], 
-                  s=3, c='red', alpha=0.5, label='Obstacles')
-        
-        # Plot Voronoi graph if requested
-        if show_graph:
-            try:
-                graph = self.build_graph()
-                drawn_edges = set()
-                for v, neighbors in graph.items():
-                    for u in neighbors:
-                        edge_key = tuple(sorted((v, u)))
-                        if edge_key not in drawn_edges:
-                            drawn_edges.add(edge_key)
-                            xs = [v[0], u[0]]
-                            ys = [v[1], u[1]]
-                            ax.plot(xs, ys, c='gray', linewidth=0.5, alpha=0.3)
-                
-                # Plot Voronoi vertices
-                if graph:
-                    vertices = np.array(list(graph.keys()))
-                    ax.scatter(vertices[:, 0], vertices[:, 1], s=5, c='orange', 
-                              alpha=0.3, label='Voronoi vertices')
-            except Exception as e:
-                print(f"Could not visualize Voronoi graph: {e}")
-        
-        # Plot path if provided
-        if path:
-            path_arr = np.array(path)
-            ax.plot(path_arr[:, 0], path_arr[:, 1], 'g-', linewidth=2, 
-                   label='Path', zorder=4)
-            # Mark start and goal
-            ax.scatter(path[0][0], path[0][1], c='green', s=100, marker='*', 
-                      zorder=5, label='Start')
-            ax.scatter(path[-1][0], path[-1][1], c='blue', s=100, marker='*', 
-                      zorder=5, label='Goal')
-            
-            # Calculate path length
-            path_length = sum(self.euclid(path[i], path[i+1]) for i in range(len(path)-1))
-            info_text = f'Path Length: {path_length:.2f}m'
-            
-            # Plot waypoints if provided
-            if waypoints:
-                wp_x = [wp.x for wp in waypoints]
-                wp_y = [wp.y for wp in waypoints]
-                ax.scatter(wp_x, wp_y, c='lime', s=50, marker='o', 
-                          zorder=5, label=f'Waypoints ({len(waypoints)})')
-                # Number waypoints
-                for i, wp in enumerate(waypoints):
-                    ax.annotate(str(i), (wp.x, wp.y), fontsize=8, 
-                              xytext=(2, 2), textcoords='offset points')
-                info_text += f'\nWaypoints: {len(waypoints)}'
-            
-            # Add info text
-            ax.text(0.02, 0.98, info_text,
-                   transform=ax.transAxes, fontsize=10, verticalalignment='top',
-                   bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.8))
-        
-        # Set plot limits
-        margin = 2.0
-        min_x, min_y = np.min(self.obs, axis=0) - margin
-        max_x, max_y = np.max(self.obs, axis=0) + margin
-        ax.set_xlim(min_x, max_x)
-        ax.set_ylim(min_y, max_y)
-        ax.set_aspect('equal')
-        ax.grid(True, alpha=0.3)
-        ax.legend(loc='upper right')
-        ax.set_xlabel('X (meters)')
-        ax.set_ylabel('Y (meters)')
-        
-        plt.tight_layout()
-        plt.show(block=block)
-    
-    def visualize_path_threaded(self,
-                               path: list[tuple[float, float]] = None,
-                               waypoints: list[WayPoint] = None,
-                               title: str = "Voronoi Path Planning",
-                               show_graph: bool = True) -> threading.Thread:
-        """
-        Visualize path in a separate thread.
-        
-        Args:
-            path: Path as list of (x, y) coordinates
-            waypoints: list of waypoints to display
-            title: Plot title
-            show_graph: Whether to show Voronoi graph edges
-            
-        Returns:
-            Thread object running the visualization
-        """
-        thread = threading.Thread(
-            target=self.visualize_path,
-            args=(path, waypoints, title, show_graph, True),
-            daemon=False
-        )
-        thread.start()
-        return thread
 
-
-def get_cartesian_points(ranges: list[float], angles: list[float]) -> np.ndarray:
-    """
-    Convert polar scan (range, angle) to Cartesian (x, y) coordinates.
-    
-    Args:
-        ranges: list of distances in meters
-        angles: list of angles in radians
-        
-    Returns:
-        NumPy array of shape (N, 2) with Cartesian coordinates
-    """
-    points = [(r * math.cos(theta), r * math.sin(theta)) 
-              for r, theta in zip(ranges, angles)]
-    return np.array(points, dtype=float)
-
-
-# # Example usage
-# if __name__ == "__main__":
-#     # Example with mock data
-#     ranges = RANGES
-#     angles = ANGLES
-    
-#     # Convert to Cartesian
-#     points = get_cartesian_points(ranges, angles)
-    
-#     # Create planner
-#     planner = VoronoiPlanner(points, safety_margin=1.0, sample_step=7)
-    
-#     # Find path
-#     start = (0.0, 0.0)
-#     goal = (1.25, 2.0)
-#     path, waypoints = planner.find_path(start, goal, num_waypoints=4)
-    
-#     if path and waypoints:
-#         print(f"Path found with {len(waypoints)} waypoints:")
-#         for i, wp in enumerate(waypoints):
-#             print(f"  {i}: ({wp.x:.2f}, {wp.y:.2f}, {wp.z:.2f})")
-        
-#         # Visualize
-#         planner.visualize_path(path, waypoints, title="Example Path")
-#     else:
-#         print("No path found")

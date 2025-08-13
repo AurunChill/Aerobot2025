@@ -117,10 +117,16 @@ class GlobalLocal:
     @staticmethod
     def get_cartesian_points(ranges: list[float], angles: list[float]) -> np.ndarray:
         """
-        Converts polar scan (range, angle) to Cartesian (x, y) coordinates in the LiDAR frame.
-        Returns NumPy array of shape (N, 2).
+        Convert polar scan (range, angle) to Cartesian (x, y) coordinates.
+        
+        Args:
+            ranges: list of distances in meters
+            angles: list of angles in radians
+            
+        Returns:
+            NumPy array of shape (N, 2) with Cartesian coordinates
         """
-        points = [(r * math.cos(theta), r * math.sin(theta)) for r, theta in zip(ranges, angles)]
+        points = [(r * math.cos(theta), r * math.sin(theta)) 
+                for r, theta in zip(ranges, angles)]
         return np.array(points, dtype=float)
-
     

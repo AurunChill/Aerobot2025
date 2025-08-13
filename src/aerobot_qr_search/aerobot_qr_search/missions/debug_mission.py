@@ -5,7 +5,6 @@ from aerobot_qr_search.drone import Drone
 from aerobot_qr_search.missions.missions import Mission
 from aerobot_qr_search.waypoints import WayPoint, path_to_waypoints
 from aerobot_qr_search.global_local import GlobalLocal
-from aerobot_qr_search.pathfinder import VoronoiPathPlanner
 from shapely.geometry import LineString
 
 
@@ -132,49 +131,6 @@ class DebugMission(Mission):
             relative_yaw_deg=0,
             hold_time_seconds=1
         )
-        
-        self.logger.info(f"Planning path {name}: local target ({target_local_x:.2f}, {target_local_y:.2f})")
-        
-        # Find safe path using Voronoi
-        data = VoronoiPathPlanner.find_safe_path(
-            ranges=distances,
-            angles=angles,
-            start=start_wp,
-            end=end_wp,
-            safe_margin=0,
-            waypoints_count=6
-        )
-        if data:
-            line, waypoints_local = data
-            if line and waypoints_local:
-                # Convert local waypoints to global using GlobalLocal
-                waypoints_global = []
-                for wp in waypoints_local:
-                    global_x, global_y = GlobalLocal.local_to_global(
-                        wp.x, wp.y, 
-                        current_pos.x, current_pos.y,
-                        yaw_enu
-                    )
-                    waypoints_global.append(WayPoint(
-                        x=global_x, 
-                        y=global_y, 
-                        z=2,
-                        relative_yaw_deg=0,
-                        hold_time_seconds=1.5
-                    ))
-                
-                self.paths.append((name, waypoints_global, line))
-                self.logger.info(f"Path {name} planned: {len(waypoints_global)} waypoints, length: {line.length:.2f}m")
-                
-                # Visualize path in separate thread
-                Thread(
-                    target=VoronoiPathPlanner.visualize_path,
-                    args=(distances, angles, line, waypoints_local, 1.0),
-                    daemon=True
-                ).start()
-                time.sleep(0.5)
-            else:
-                self.logger.warning(f"Could not plan path {name}")
             
     def _execute_next_path(self):
         """Execute next planned path"""

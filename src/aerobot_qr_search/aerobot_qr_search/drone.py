@@ -12,14 +12,15 @@ from aerobot_qr_search.mavros_services import  \
 from aerobot_qr_search.mavros_setpoints import \
     PositionSetpoint, VelocitySetpoint, AttitudeSetpoint, \
     ThrustSetpoint, NavigationSetpoints
-from aerobot_qr_search.waypoints import WayPoint
+from aerobot_qr_search.visualizer import Visualizer
 
 
 class Drone:
-    def __init__(self, drone_name: str, node: Node):
+    def __init__(self, drone_name: str, node: Node, visualizer: Visualizer = None):
         self.drone_name = drone_name
         self.node = node
         self.logger = node.get_logger()
+        self.visualizer = visualizer
         self.init_sensors()
         self.init_services()
         self.init_setpoints()
@@ -30,12 +31,12 @@ class Drone:
         self.magnetometer    = Magnetometer(drone_name=self.drone_name, node=self.node)
         self.barometer       = Barometer(drone_name=self.drone_name, node=self.node)
         self.gps_sensor      = GPS_Sensor(drone_name=self.drone_name, node=self.node)
-        self.lidar           = Lidar(drone_name=self.drone_name, node=self.node)
-        self.camera          = CameraQR(drone_name=self.drone_name, node=self.node)
-        self.camera_down     = CameraQRDown(drone_name=self.drone_name, node=self.node)
-        self.depth_camera    = DepthCamera(drone_name=self.drone_name, node=self.node)
+        self.lidar           = Lidar(drone_name=self.drone_name, node=self.node, visualizer=self.visualizer)
+        self.camera          = CameraQR(drone_name=self.drone_name, node=self.node, visualizer=self.visualizer)
+        self.camera_down     = CameraQRDown(drone_name=self.drone_name, node=self.node, visualizer=self.visualizer)
+        self.depth_camera    = DepthCamera(drone_name=self.drone_name, node=self.node, visualizer=self.visualizer)
         self.depth_cloud     = DepthCloud(drone_name=self.drone_name, node=self.node)
-
+        
     def init_services(self):
         self.arming_client   = ArmingClient(drone_name = self.drone_name, node=self.node)
         self.land_client     = LandClient(drone_name = self.drone_name, node=self.node)
@@ -79,4 +80,3 @@ class Drone:
             delta += 360
 
         return delta
-
