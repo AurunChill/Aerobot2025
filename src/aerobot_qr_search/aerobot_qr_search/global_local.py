@@ -1,88 +1,106 @@
+#!/usr/bin/env python3
+
+"""Coordinate conversion utilities between local (drone) and global frames.
+
+Contains helper functions to convert offsets and waypoint lists between
+local drone coordinates and global ENU coordinates, plus a small utility
+to convert polar scan data (ranges, angles) to Cartesian points.
+"""
+
 import math
-from typing import Tuple
 
 import numpy as np
 
-from aerobot_qr_search.waypoints import WayPoint
+from   aerobot_qr_search.waypoints import WayPoint
 
 
 class GlobalLocal:
-    """Static methods for coordinate conversion between global and local frames"""
-    
+    """Static methods for coordinate conversion between global and local frames."""
+
     @staticmethod
-    def local_to_global_offset(local_forward: float, local_right: float, yaw_enu_deg: float) -> Tuple[float, float]:
-        """Convert local drone offset to global coordinates
-        
+    def local_to_global_offset(local_forward: float, local_right: float, yaw_enu_deg: float) -> tuple[float, float]:
+        """Convert a local (forward/right) offset into global XY offsets.
+
+        The drone-local frame uses `forward` (positive forward) and `right`
+        (positive to the right). Yaw is given in ENU degrees.
+
         Args:
-            local_forward: offset forward (positive) / backward (negative) relative to drone
-            local_right: offset right (positive) / left (negative) relative to drone
-            yaw_enu_deg: drone yaw in ENU frame (degrees)
-        
+            local_forward (float): Forward offset (m). Positive = forward.
+            local_right (float): Right offset (m). Positive = right.
+            yaw_enu_deg (float): Drone yaw in ENU convention (degrees).
+
         Returns:
-            (global_x, global_y): offset in global coordinates
+            tuple: (global_x, global_y) offsets in global ENU coordinates.
         """
         yaw_rad = math.radians(yaw_enu_deg)
         cos_yaw = math.cos(yaw_rad)
         sin_yaw = math.sin(yaw_rad)
-        
-        # Transform local to global
-        # In ENU: X is East, Y is North
-        # Drone forward aligns with yaw direction
+
+        # Transform local to global (signs preserved from original implementation)
         global_x = -(local_forward * cos_yaw - local_right * sin_yaw)
         global_y = -(local_forward * sin_yaw + local_right * cos_yaw)
 
         return global_x, global_y
-    
+
     @staticmethod
-    def local_to_global_at_position(local_x: float, local_y: float, 
-                                    position_x: float, position_y: float, 
-                                    yaw_enu_deg: float) -> Tuple[float, float]:
-        """Convert local coordinates to global at specific position
-        
+    def local_to_global_at_position(local_x: float, local_y: float,
+                                    position_x: float, position_y: float,
+                                    yaw_enu_deg: float) -> tuple[float, float]:
+        """Transform a local XY coordinate into global coordinates at a given origin.
+
+        The local coordinates are rotated by the given yaw and translated by the
+        provided global origin (position_x, position_y).
+
         Args:
-            local_x: local X coordinate
-            local_y: local Y coordinate
-            position_x: global X position where local origin is
-            position_y: global Y position where local origin is
-            yaw_enu_deg: orientation in ENU frame (degrees)
-        
+            local_x (float): Local X coordinate (m).
+            local_y (float): Local Y coordinate (m).
+            position_x (float): Global X coordinate of the local origin (m).
+            position_y (float): Global Y coordinate of the local origin (m).
+            yaw_enu_deg (float): Orientation of the local frame in ENU degrees.
+
         Returns:
-            (global_x, global_y): global coordinates
+            tuple: (global_x, global_y) coordinates in the global ENU frame.
         """
         yaw_rad = math.radians(yaw_enu_deg)
         cos_yaw = math.cos(yaw_rad)
         sin_yaw = math.sin(yaw_rad)
-        
+
         global_x = position_x + local_x * cos_yaw - local_y * sin_yaw
         global_y = position_y + local_x * sin_yaw + local_y * cos_yaw
-        
+
         return global_x, global_y
-    
+
     @staticmethod
     def global_to_local(global_x: float, global_y: float,
                         origin_x: float, origin_y: float,
-                        yaw_enu_deg: float) -> Tuple[float, float]:
-        """Convert global coordinates to local frame
-        
+                        yaw_enu_deg: float) -> tuple[float, float]:
+        """Convert global ENU coordinates to local coordinates relative to an origin.
+
+        The function first translates the global point by the origin, then rotates
+        into the local frame defined by `yaw_enu_deg`.
+
         Args:
-            global_x: global X coordinate
-            global_y: global Y coordinate
-            origin_x: local origin X in global frame
-            origin_y: local origin Y in global frame
-            yaw_enu_deg: orientation in ENU frame (degrees)
-        
+            global_x (float): Global X coordinate (m).
+            global_y (float): Global Y coordinate (m).
+            origin_x (float): Global X of the local origin (m).
+            origin_y (float): Global Y of the local origin (m).
+            yaw_enu_deg (float): Yaw of the local frame in ENU degrees.
+
         Returns:
-            (local_x, local_y): local coordinates
+            tuple: (local_x, local_y) coordinates in the local frame.
         """
         yaw_rad = math.radians(yaw_enu_deg)
         cos_yaw = math.cos(yaw_rad)
         sin_yaw = math.sin(yaw_rad)
+
         # Translate to origin
         dx = global_x - origin_x
         dy = global_y - origin_y
-        # Rotate to local frame
+
+        # Rotate into local frame
         local_x = dx * cos_yaw + dy * sin_yaw
         local_y = -dx * sin_yaw + dy * cos_yaw
+
         return local_x, local_y
 
     @staticmethod
@@ -90,19 +108,32 @@ class GlobalLocal:
         waypoints: list[WayPoint],
         yaw_enu_deg: float,
         position_xy: tuple[float, float]
-    ) -> list[WayPoint]: 
-        """
-        Converts a list of local waypoints into global waypoints.
-        frame="ENU" by default; pass frame="NED" if x=forward (north), y=right (east).
+    ) -> list[WayPoint]:
+        """Convert a list of local WayPoint objects into global WayPoint objects.
+
+        The local waypoints are interpreted in the drone-local XY frame and are
+        rotated by `yaw_enu_deg` and translated by `position_xy` to produce
+        global ENU coordinates. The waypoint Z, relative yaw and hold time are
+        preserved.
+
+        Args:
+            waypoints (list[WayPoint]): Local waypoints to convert.
+            yaw_enu_deg (float): Yaw of the local frame in ENU degrees.
+            position_xy (tuple): (px, py) global position of the local origin.
+
+        Returns:
+            list[WayPoint]: New list of WayPoint objects expressed in global coordinates.
         """
         yaw_rad = math.radians(yaw_enu_deg)
         c, s = math.cos(yaw_rad), math.sin(yaw_rad)
         global_wps: list[WayPoint] = []
         px, py = position_xy
+
         for wp in waypoints:
             x, y = wp.x, wp.y
-            gx = px + x*c - y*s
-            gy = py + x*s + y*c
+            gx = px + x * c - y * s
+            gy = py + x * s + y * c
+
             global_wps.append(
                 WayPoint(
                     x=gx,
@@ -112,21 +143,20 @@ class GlobalLocal:
                     hold_time_seconds=wp.hold_time_seconds
                 )
             )
+
         return global_wps
-    
+
     @staticmethod
     def get_cartesian_points(ranges: list[float], angles: list[float]) -> np.ndarray:
-        """
-        Convert polar scan (range, angle) to Cartesian (x, y) coordinates.
-        
+        """Convert polar scan (ranges, angles) to Cartesian (x, y) points.
+
         Args:
-            ranges: list of distances in meters
-            angles: list of angles in radians
-            
+            ranges (list[float]): Distances in meters.
+            angles (list[float]): Angles in radians matching `ranges`.
+
         Returns:
-            NumPy array of shape (N, 2) with Cartesian coordinates
+            numpy.ndarray: Array of shape (N, 2) with float coordinates [[x, y], ...].
         """
-        points = [(r * math.cos(theta), r * math.sin(theta)) 
-                for r, theta in zip(ranges, angles)]
+        points = [(r * math.cos(theta), r * math.sin(theta))
+                  for r, theta in zip(ranges, angles)]
         return np.array(points, dtype=float)
-    

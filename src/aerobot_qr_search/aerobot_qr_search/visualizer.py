@@ -1,79 +1,116 @@
 #!/usr/bin/env python3
-"""
-Unified visualization system for drone sensors and planning
 
-Modified to run GUI in a separate process to avoid Tk/Tcl timers conflicts
-when the Visualizer is used from a multi-threaded program (like a drone loop).
+"""
+Unified visualization system for drone sensors and planning systems.
+
+This module provides a multi-process visualization system that safely displays
+camera feeds, depth data, lidar maps and paths in a single matplotlib window.
+The visualization runs in a separate process to avoid GUI thread conflicts.
 """
 
-import threading
 import queue
+import threading
 import time
+from   typing import Any, Optional
 
-import numpy as np
 import cv2
-import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
-
+import matplotlib.pyplot as plt
 import multiprocessing as mp
+import numpy as np
+
+
+# Constants
+DEFAULT_QUEUE_SIZE = 2
+PATH_QUEUE_SIZE = 5
+MAX_PATHS_STORED = 5
+FORWARD_INTERVAL = 0.02  # 50 Hz
+DRAW_INTERVAL = 0.03     # ~30 FPS
+GUI_SLEEP_INTERVAL = 0.01
+FORWARDER_SLEEP_INTERVAL = 0.001
+
+# QR Detection colors
+QR_COLORS = [(0, 255, 0), (255, 0, 0), (0, 0, 255), (255, 255, 0)]
 
 
 class Visualizer:
-    """
-    Unified visualization for all drone sensors and planning systems.
-    Shows cameras, depth, lidar map and paths in single window.
-
-    Implementation detail:
-    - The Visualizer maintains thread-local queues (queue.Queue) so existing code
-      that calls update_camera/update_lidar etc does not change.
-    - A background forwarder thread reads those local queues and forwards messages
-      into a multiprocessing.Queue consumed by a separate GUI process which runs
-      matplotlib (GUI) safely in its main thread.
+    """Unified visualization for all drone sensors and planning systems.
+    
+    Shows cameras, depth, lidar map and paths in single window using a
+    multi-process architecture for thread-safe GUI operations.
+    
+    The Visualizer maintains thread-local queues so existing code that calls
+    update_camera/update_lidar etc does not change. A background forwarder 
+    thread reads those local queues and forwards messages into a 
+    multiprocessing.Queue consumed by a separate GUI process which runs
+    matplotlib safely in its main thread.
+    
+    Attributes:
+        running (bool): Whether the visualizer is currently active.
+        camera_image (np.ndarray): Current front camera image.
+        camera_down_image (np.ndarray): Current bottom camera image.
+        depth_image (np.ndarray): Current depth camera image.
+        lidar_data (dict): Current lidar scan data.
+        paths (list): list of paths to visualize.
     """
 
     def __init__(self):
+        """Initialize the visualizer with default settings."""
+        # Process control
         self.running = False
-        self.viz_thread = None  # forwarding thread (in main process)
-        self._viz_proc = None   # process running the GUI
+        self.viz_thread = None
+        self._viz_proc = None
         self._proc_queue = None
 
-        # Data queues for thread-safe updates (thread-local; cheap, non-blocking)
-        self.camera_queue = queue.Queue(maxsize=2)
-        self.camera_down_queue = queue.Queue(maxsize=2)
-        self.depth_queue = queue.Queue(maxsize=2)
-        self.lidar_queue = queue.Queue(maxsize=2)
-        self.path_queue = queue.Queue(maxsize=5)
-
-        # Current data (kept in main process for possible sync / queries)
-        self.camera_image = None
-        self.camera_down_image = None
-        self.depth_image = None
-        self.lidar_data = None
-        self.paths = []  # List of (path, waypoints, title, color)
-
-        # Matplotlib setup (not used in main process now)
+        # Thread-safe data queues
+        self._setup_data_queues()
+        
+        # Current data storage
+        self._initialize_data_storage()
+        
+        # Matplotlib setup (not used in main process)
         self.fig = None
         self.axes = {}
         self.lidar_artists = {}
 
-        # Forwarder control
+        # Process control
         self._forwarder_thread = None
-        self._forward_interval = 0.02  # 50 Hz forward attempt
-        self._mp_ctx = mp.get_context('spawn')  # safer for GUI libs
+        self._forward_interval = FORWARD_INTERVAL
+        self._mp_ctx = mp.get_context('spawn')
+
+    def _setup_data_queues(self) -> None:
+        """Initialize all thread-safe data queues."""
+        self.camera_queue = queue.Queue(maxsize=DEFAULT_QUEUE_SIZE)
+        self.camera_down_queue = queue.Queue(maxsize=DEFAULT_QUEUE_SIZE)
+        self.depth_queue = queue.Queue(maxsize=DEFAULT_QUEUE_SIZE)
+        self.lidar_queue = queue.Queue(maxsize=DEFAULT_QUEUE_SIZE)
+        self.path_queue = queue.Queue(maxsize=PATH_QUEUE_SIZE)
+
+    def _initialize_data_storage(self) -> None:
+        """Initialize data storage for current sensor readings."""
+        self.camera_image = None
+        self.camera_down_image = None
+        self.depth_image = None
+        self.lidar_data = None
+        self.paths = []
 
     # -------------------------
-    # Lifecycle
+    # Lifecycle Management
     # -------------------------
-    def start(self):
-        """Start visualization: spawn GUI process and forwarder thread"""
+    
+    def start(self) -> None:
+        """Start visualization: spawn GUI process and forwarder thread."""
         if self.running:
             return
+            
         self.running = True
+        self._start_gui_process()
+        self._start_forwarder_thread()
+        print(f"Visualizer started (gui pid={self._viz_proc.pid if self._viz_proc else 'N/A'})")
 
-        # create multiprocessing queue for communication to GUI proc
+    def _start_gui_process(self) -> None:
+        """Start the GUI process for matplotlib visualization."""
         self._proc_queue = self._mp_ctx.Queue(maxsize=10)
-
-        # spawn GUI process
         self._viz_proc = self._mp_ctx.Process(
             target=_viz_process_main,
             args=(self._proc_queue,),
@@ -81,167 +118,305 @@ class Visualizer:
         )
         self._viz_proc.start()
 
-        # start forwarder thread (reads local thread queues and puts into proc queue)
-        self._forwarder_thread = threading.Thread(target=self._forward_queues, daemon=True)
+    def _start_forwarder_thread(self) -> None:
+        """Start the forwarder thread that sends data to GUI process."""
+        self._forwarder_thread = threading.Thread(
+            target=self._forward_queues, 
+            daemon=True
+        )
         self._forwarder_thread.start()
 
-        print(f"Visualizer started (gui pid={self._viz_proc.pid if self._viz_proc else 'N/A'})")
-
-    def stop(self):
-        """Stop visualization: stop forwarder and terminate GUI process cleanly"""
+    def stop(self) -> None:
+        """Stop visualization: stop forwarder and terminate GUI process cleanly."""
         if not self.running:
             return
+            
         self.running = False
+        self._stop_forwarder_thread()
+        self._stop_gui_process()
+        self._cleanup_resources()
+        print("Visualizer stopped")
 
-        # wait forwarder to finish
+    def _stop_forwarder_thread(self) -> None:
+        """Stop the forwarder thread safely."""
         if self._forwarder_thread:
             self._forwarder_thread.join(timeout=1.0)
 
-        # send exit command to GUI process and wait
+    def _stop_gui_process(self) -> None:
+        """Stop the GUI process safely."""
+        self._send_exit_command()
+        self._wait_for_process_termination()
+
+    def _send_exit_command(self) -> None:
+        """Send exit command to GUI process."""
+        if not self._proc_queue:
+            return
+            
         try:
-            if self._proc_queue:
-                # best-effort: do not block if queue full
-                try:
-                    self._proc_queue.put_nowait({'cmd': 'exit'})
-                except Exception:
-                    try:
-                        self._proc_queue.put({'cmd': 'exit'}, timeout=0.5)
-                    except Exception:
-                        pass
-            if self._viz_proc:
-                self._viz_proc.join(timeout=1.0)
-                if self._viz_proc.is_alive():
-                    try:
-                        self._viz_proc.terminate()
-                    except Exception:
-                        pass
+            self._proc_queue.put_nowait({'cmd': 'exit'})
+        except Exception:
+            try:
+                self._proc_queue.put({'cmd': 'exit'}, timeout=0.5)
+            except Exception:
+                pass
+
+    def _wait_for_process_termination(self) -> None:
+        """Wait for GUI process to terminate, force if necessary."""
+        if not self._viz_proc:
+            return
+            
+        try:
+            self._viz_proc.join(timeout=1.0)
+            if self._viz_proc.is_alive():
+                self._viz_proc.terminate()
         except Exception:
             pass
 
-        # cleanup local windows (if any)
+    def _cleanup_resources(self) -> None:
+        """Clean up any remaining resources."""
         try:
             cv2.destroyAllWindows()
         except Exception:
             pass
 
-        # keep API: close any local fig if created earlier (usually none)
         if self.fig:
             try:
                 plt.close(self.fig)
             except Exception:
                 pass
 
-        print("Visualizer stopped")
-
     # -------------------------
-    # Data API (unchanged)
+    # Camera Updates
     # -------------------------
-    def update_camera(self, image: np.ndarray, qr_detections: list = None):
-        """Update front camera view with optional QR detections"""
+    
+    def update_camera(self, image: np.ndarray, qr_detections: list = None) -> None:
+        """Update front camera view with optional QR detections.
+        
+        Args:
+            image (np.ndarray): Camera image in BGR format.
+            qr_detections (list, optional): list of QR detection tuples 
+                                          (data, points, additional_info).
+        """
         if image is None:
             return
 
-        # Draw QR detections if provided (in main process) — original behaviour
-        if qr_detections:
-            image = image.copy()
-            for data, points, _ in qr_detections:
-                if points is not None:
-                    pts = np.array(points, dtype=np.int32).reshape((-1, 1, 2))
-                    cv2.polylines(image, [pts], True, (0, 255, 0), 3)
-                    if pts.shape[0] > 0:
-                        x0, y0 = pts[0, 0]
-                        cv2.putText(image, data, (int(x0), int(y0) - 10),
-                                  cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+        processed_image = self._process_camera_image(image, qr_detections)
+        self.camera_image = processed_image
+        self._queue_camera_update(processed_image, self.camera_queue)
 
-        # keep local reference (so main process can still query)
-        self.camera_image = image
-
-        # push into thread-local queue (non-blocking, drop oldest if full)
-        try:
-            self.camera_queue.put_nowait(image)
-        except queue.Full:
-            try:
-                self.camera_queue.get_nowait()
-                self.camera_queue.put_nowait(image)
-            except Exception:
-                pass
-
-    def update_camera_down(self, image: np.ndarray, qr_detections: list = None):
-        """Update bottom camera view with optional QR detections"""
+    def update_camera_down(self, image: np.ndarray, qr_detections: list = None) -> None:
+        """Update bottom camera view with optional QR detections.
+        
+        Args:
+            image (np.ndarray): Camera image in BGR format.
+            qr_detections (list, optional): list of QR detection tuples 
+                                          (data, points, additional_info).
+        """
         if image is None:
             return
 
-        if qr_detections:
-            image = image.copy()
-            colors = [(0, 255, 0), (255, 0, 0), (0, 0, 255), (255, 255, 0)]
-            for i, (data, points, _) in enumerate(qr_detections):
-                if points is not None:
-                    color = colors[i % len(colors)]
-                    pts = np.array(points, dtype=np.int32).reshape((-1, 1, 2))
-                    cv2.polylines(image, [pts], True, color, 3)
-                    if pts.shape[0] > 0:
-                        x0, y0 = pts[0, 0]
-                        cv2.putText(image, f"QR: {data}", (int(x0), int(y0) - 10),
-                                  cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+        processed_image = self._process_camera_down_image(image, qr_detections)
+        self.camera_down_image = processed_image
+        self._queue_camera_update(processed_image, self.camera_down_queue)
 
-        self.camera_down_image = image
+    def _process_camera_image(self, image: np.ndarray, qr_detections: list) -> np.ndarray:
+        """Process front camera image with QR detections overlay.
+        
+        Args:
+            image (np.ndarray): Original camera image.
+            qr_detections (list): QR detection data.
+            
+        Returns:
+            np.ndarray: Processed image with QR overlays.
+        """
+        if not qr_detections:
+            return image
+
+        for data, points, _ in qr_detections:
+            if points is not None:
+                self._draw_qr_detection(image, data, points, (0, 255, 0))
+        return image
+
+    def _process_camera_down_image(self, image: np.ndarray, qr_detections: list) -> np.ndarray:
+        """Process bottom camera image with multi-colored QR detections.
+        
+        Args:
+            image (np.ndarray): Original camera image.
+            qr_detections (list): QR detection data.
+            
+        Returns:
+            np.ndarray: Processed image with colored QR overlays.
+        """
+        if not qr_detections:
+            return image
+
+        for i, (data, points, _) in enumerate(qr_detections):
+            if points is not None:
+                color = QR_COLORS[i % len(QR_COLORS)]
+                self._draw_qr_detection(image, f"QR: {data}", points, color)
+        return image
+
+    def _draw_qr_detection(self, image: np.ndarray, text: str, points: list, color: tuple[int, int, int]) -> None:
+        """Draw QR detection overlay on image.
+        
+        Args:
+            image (np.ndarray): Image to draw on (modified in place).
+            text (str): Text to display.
+            points (list): QR code corner points.
+            color (tuple): RGB color for the overlay.
+        """
+        pts = np.array(points, dtype=np.int32).reshape((-1, 1, 2))
+        cv2.polylines(image, [pts], True, color, 3)
+        
+        if pts.shape[0] > 0:
+            x0, y0 = pts[0, 0]
+            cv2.putText(image, text, (int(x0), int(y0) - 10),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+
+    def _queue_camera_update(self, image: np.ndarray, target_queue: queue.Queue) -> None:
+        """Queue camera image update, dropping oldest if full.
+        
+        Args:
+            image (np.ndarray): Image to queue.
+            target_queue (queue.Queue): Queue to add image to.
+        """
         try:
-            self.camera_down_queue.put_nowait(image)
+            target_queue.put_nowait(image)
         except queue.Full:
             try:
-                self.camera_down_queue.get_nowait()
-                self.camera_down_queue.put_nowait(image)
+                target_queue.get_nowait()
+                target_queue.put_nowait(image)
             except Exception:
                 pass
 
-    def update_depth(self, depth_image: np.ndarray):
-        """Update depth camera view"""
+    # -------------------------
+    # Depth Camera Updates
+    # -------------------------
+    
+    def update_depth(self, depth_image: np.ndarray) -> None:
+        """Update depth camera view with colorized depth data.
+        
+        Args:
+            depth_image (np.ndarray): Raw depth image with distance values.
+        """
         if depth_image is None:
             return
 
-        # Convert depth to colormap (same logic as before)
-        valid_mask = np.isfinite(depth_image) & (depth_image > 0)
-        if np.any(valid_mask):
-            depth_clean = depth_image.copy()
-            depth_clean[~valid_mask] = 0
-
-            valid_depths = depth_image[valid_mask]
-            min_depth = np.min(valid_depths)
-            max_depth = np.max(valid_depths)
-
-            if max_depth > min_depth:
-                depth_normalized = np.zeros_like(depth_clean, dtype=np.uint8)
-                depth_normalized[valid_mask] = ((depth_clean[valid_mask] - min_depth) /
-                                                (max_depth - min_depth) * 255).astype(np.uint8)
-            else:
-                depth_normalized = np.zeros_like(depth_clean, dtype=np.uint8)
-
-            depth_colormap = cv2.applyColorMap(depth_normalized, cv2.COLORMAP_JET)
-            depth_colormap[~valid_mask] = [0, 0, 0]
-            cv2.putText(depth_colormap, f"Range: {min_depth:.1f}-{max_depth:.1f}m",
-                       (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-        else:
-            depth_colormap = np.zeros((depth_image.shape[0], depth_image.shape[1], 3), dtype=np.uint8)
-            cv2.putText(depth_colormap, "No valid depth data", (10, 30),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-
+        depth_colormap = self._create_depth_colormap(depth_image)
         self.depth_image = depth_colormap
-        try:
-            self.depth_queue.put_nowait(depth_colormap)
-        except queue.Full:
-            try:
-                self.depth_queue.get_nowait()
-                self.depth_queue.put_nowait(depth_colormap)
-            except Exception:
-                pass
+        self._queue_camera_update(depth_colormap, self.depth_queue)
 
-    def update_lidar(self, ranges: list, angles: list, gaps: list = None,
-                     room_polygon=None, scan_path=None, waypoints: list = None):
-        """Update lidar map visualization"""
+    def _create_depth_colormap(self, depth_image: np.ndarray) -> np.ndarray:
+        """Convert depth image to colorized visualization.
+        
+        Args:
+            depth_image (np.ndarray): Raw depth data.
+            
+        Returns:
+            np.ndarray: Colorized depth image.
+        """
+        valid_mask = np.isfinite(depth_image) & (depth_image > 0)
+        
+        if not np.any(valid_mask):
+            return self._create_no_depth_image(depth_image.shape)
+
+        valid_depths = depth_image[valid_mask]
+        min_depth = np.min(valid_depths)
+        max_depth = np.max(valid_depths)
+
+        depth_normalized = self._normalize_depth_values(depth_image, valid_mask, min_depth, max_depth)
+        depth_colormap = cv2.applyColorMap(depth_normalized, cv2.COLORMAP_JET)
+        depth_colormap[~valid_mask] = [0, 0, 0]
+        
+        self._add_depth_range_text(depth_colormap, min_depth, max_depth)
+        return depth_colormap
+
+    def _normalize_depth_values(self, depth_clean: np.ndarray, valid_mask: np.ndarray, 
+                               min_depth: float, max_depth: float) -> np.ndarray:
+        """Normalize depth values to 0-255 range.
+        
+        Args:
+            depth_clean (np.ndarray): Cleaned depth data.
+            valid_mask (np.ndarray): Mask of valid depth pixels.
+            min_depth (float): Minimum valid depth value.
+            max_depth (float): Maximum valid depth value.
+            
+        Returns:
+            np.ndarray: Normalized depth values as uint8.
+        """
+        depth_normalized = np.zeros_like(depth_clean, dtype=np.uint8)
+        
+        if max_depth > min_depth:
+            depth_normalized[valid_mask] = (
+                (depth_clean[valid_mask] - min_depth) / (max_depth - min_depth) * 255
+            ).astype(np.uint8)
+            
+        return depth_normalized
+
+    def _create_no_depth_image(self, shape: tuple[int, int]) -> np.ndarray:
+        """Create placeholder image when no depth data is available.
+        
+        Args:
+            shape (tuple): Shape of the output image (height, width).
+            
+        Returns:
+            np.ndarray: Black image with "No valid depth data" text.
+        """
+        no_depth_image = np.zeros((shape[0], shape[1], 3), dtype=np.uint8)
+        cv2.putText(no_depth_image, "No valid depth data", (10, 30),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+        return no_depth_image
+
+    def _add_depth_range_text(self, image: np.ndarray, min_depth: float, max_depth: float) -> None:
+        """Add depth range information to the depth image.
+        
+        Args:
+            image (np.ndarray): Image to add text to (modified in place).
+            min_depth (float): Minimum depth value.
+            max_depth (float): Maximum depth value.
+        """
+        cv2.putText(image, f"Range: {min_depth:.1f}-{max_depth:.1f}m",
+                   (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+
+    # -------------------------
+    # Lidar Updates
+    # -------------------------
+    
+    def update_lidar(self, ranges: list[float], angles: list[float], gaps: list = None,
+                     room_polygon=None, scan_path=None, waypoints: list = None) -> None:
+        """Update lidar map visualization with scan data and navigation info.
+        
+        Args:
+            ranges (list): list of distance measurements.
+            angles (list): list of corresponding angles for each range.
+            gaps (list, optional): list of detected gaps in the environment.
+            room_polygon (object, optional): Polygon representing detected room boundaries.
+            scan_path (object, optional): Path for scanning operations.
+            waypoints (list, optional): list of navigation waypoints.
+        """
         if not ranges or not angles:
             return
 
-        lidar_data = {
+        lidar_data = self._create_lidar_data_dict(ranges, angles, gaps, room_polygon, scan_path, waypoints)
+        self.lidar_data = lidar_data
+        self._queue_lidar_update(lidar_data)
+
+    def _create_lidar_data_dict(self, ranges: list[float], angles: list[float], gaps: list,
+                               room_polygon, scan_path, waypoints: list) -> dict[str, Any]:
+        """Create standardized lidar data dictionary.
+        
+        Args:
+            ranges (list): Distance measurements.
+            angles (list): Angle measurements.
+            gaps (list): Detected gaps.
+            room_polygon: Room boundary polygon.
+            scan_path: Scanning path.
+            waypoints (list): Navigation waypoints.
+            
+        Returns:
+            dict: Standardized lidar data structure.
+        """
+        return {
             'ranges': ranges,
             'angles': angles,
             'gaps': gaps or [],
@@ -250,7 +425,12 @@ class Visualizer:
             'waypoints': waypoints or []
         }
 
-        self.lidar_data = lidar_data
+    def _queue_lidar_update(self, lidar_data: dict[str, Any]) -> None:
+        """Queue lidar data update, dropping oldest if full.
+        
+        Args:
+            lidar_data (dict): Lidar data to queue.
+        """
         try:
             self.lidar_queue.put_nowait(lidar_data)
         except queue.Full:
@@ -260,18 +440,43 @@ class Visualizer:
             except Exception:
                 pass
 
+    # -------------------------
+    # Path Management
+    # -------------------------
+    
     def add_path(self, path: list, waypoints: list = None,
-                 title: str = "Path", color: str = 'green'):
-        """Add a path to be visualized on lidar map"""
+                 title: str = "Path", color: str = 'green') -> None:
+        """Add a path to be visualized on lidar map.
+        
+        Args:
+            path (list): list of path coordinates.
+            waypoints (list, optional): Associated waypoints for the path.
+            title (str): Display title for the path.
+            color (str): Color for path visualization.
+        """
         if not path:
             return
 
         path_data = (path, waypoints or [], title, color)
+        self._store_path_data(path_data)
+        self._queue_path_update(path_data)
+
+    def _store_path_data(self, path_data: tuple) -> None:
+        """Store path data in local memory with size limit.
+        
+        Args:
+            path_data (tuple): Path data tuple to store.
+        """
         self.paths.append(path_data)
-        # keep only last 5 in main process memory
-        if len(self.paths) > 5:
+        if len(self.paths) > MAX_PATHS_STORED:
             self.paths.pop(0)
 
+    def _queue_path_update(self, path_data: tuple) -> None:
+        """Queue path update, dropping oldest if full.
+        
+        Args:
+            path_data (tuple): Path data to queue.
+        """
         try:
             self.path_queue.put_nowait(path_data)
         except queue.Full:
@@ -281,8 +486,8 @@ class Visualizer:
             except Exception:
                 pass
 
-    def clear_paths(self):
-        """Clear all visualized paths"""
+    def clear_paths(self) -> None:
+        """Clear all visualized paths from memory and queue."""
         self.paths = []
         while not self.path_queue.empty():
             try:
@@ -291,326 +496,581 @@ class Visualizer:
                 break
 
     # -------------------------
-    # Forwarder thread (main process): sends updates to GUI process
+    # Forwarder Thread
     # -------------------------
-    def _forward_queues(self):
-        """
-        Forward items from local thread queues to the GUI process via multiprocessing.Queue.
-        We convert them into a small message dict to minimize overhead.
+    
+    def _forward_queues(self) -> None:
+        """Forward items from local thread queues to the GUI process.
+        
+        Converts queue items into message dictionaries and sends them via
+        multiprocessing.Queue to minimize overhead and ensure thread safety.
         """
         if self._proc_queue is None:
             return
 
-        last_send = 0.0
-        # simple loop - keep running while self.running is True
         while self.running:
-            sent_any = False
-            try:
-                # camera (prefer latest image)
-                try:
-                    img = self.camera_queue.get_nowait()
-                    # convert to RGB for matplotlib display (child process will expect RGB)
-                    self._proc_queue.put_nowait({'cmd': 'camera', 'img': cv2.cvtColor(img, cv2.COLOR_BGR2RGB)})
-                    sent_any = True
-                except queue.Empty:
-                    pass
-                except Exception:
-                    pass
+            sent_any = self._process_all_queue_updates()
+            self._throttle_forwarder_loop(sent_any)
 
-                # camera_down
-                try:
-                    img2 = self.camera_down_queue.get_nowait()
-                    self._proc_queue.put_nowait({'cmd': 'camera_down', 'img': cv2.cvtColor(img2, cv2.COLOR_BGR2RGB)})
-                    sent_any = True
-                except queue.Empty:
-                    pass
-                except Exception:
-                    pass
+    def _process_all_queue_updates(self) -> bool:
+        """Process updates from all local queues.
+        
+        Returns:
+            bool: True if any updates were sent.
+        """
+        sent_any = False
+        try:
+            sent_any |= self._forward_camera_updates()
+            sent_any |= self._forward_depth_updates()
+            sent_any |= self._forward_lidar_updates()
+            sent_any |= self._forward_path_updates()
+        except Exception:
+            # Swallow exceptions to avoid crashing main mission loop
+            pass
+        return sent_any
 
-                # depth
-                try:
-                    d = self.depth_queue.get_nowait()
-                    # depth already converted to color image earlier
-                    self._proc_queue.put_nowait({'cmd': 'depth', 'img': d})
-                    sent_any = True
-                except queue.Empty:
-                    pass
-                except Exception:
-                    pass
+    def _forward_camera_updates(self) -> bool:
+        """Forward camera updates to GUI process.
+        
+        Returns:
+            bool: True if any updates were sent.
+        """
+        sent_any = False
+        
+        # Front camera
+        try:
+            img = self.camera_queue.get_nowait()
+            self._proc_queue.put_nowait({
+                'cmd': 'camera', 
+                'img': cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            })
+            sent_any = True
+        except (queue.Empty, Exception):
+            pass
 
-                # lidar
-                try:
-                    ld = self.lidar_queue.get_nowait()
-                    self._proc_queue.put_nowait({'cmd': 'lidar', 'data': ld})
-                    sent_any = True
-                except queue.Empty:
-                    pass
-                except Exception:
-                    pass
+        # Bottom camera
+        try:
+            img2 = self.camera_down_queue.get_nowait()
+            self._proc_queue.put_nowait({
+                'cmd': 'camera_down', 
+                'img': cv2.cvtColor(img2, cv2.COLOR_BGR2RGB)
+            })
+            sent_any = True
+        except (queue.Empty, Exception):
+            pass
 
-                # paths (may contain WayPoint objects) - forward as-is (pickle must succeed)
-                try:
-                    while True:
-                        p = self.path_queue.get_nowait()
-                        self._proc_queue.put_nowait({'cmd': 'path', 'data': p})
-                        sent_any = True
-                except queue.Empty:
-                    pass
-                except Exception:
-                    pass
+        return sent_any
 
-            except Exception:
-                # swallow — do not crash main mission loop due to visualizer
-                pass
+    def _forward_depth_updates(self) -> bool:
+        """Forward depth updates to GUI process.
+        
+        Returns:
+            bool: True if any updates were sent.
+        """
+        try:
+            depth_img = self.depth_queue.get_nowait()
+            self._proc_queue.put_nowait({'cmd': 'depth', 'img': depth_img})
+            return True
+        except (queue.Empty, Exception):
+            return False
 
-            # throttle loop a bit to avoid busy-waiting
-            if not sent_any:
-                time.sleep(self._forward_interval)
-            else:
-                # give small breathing to queue consumers
-                time.sleep(0.001)
+    def _forward_lidar_updates(self) -> bool:
+        """Forward lidar updates to GUI process.
+        
+        Returns:
+            bool: True if any updates were sent.
+        """
+        try:
+            lidar_data = self.lidar_queue.get_nowait()
+            self._proc_queue.put_nowait({'cmd': 'lidar', 'data': lidar_data})
+            return True
+        except (queue.Empty, Exception):
+            return False
 
-    # -------------------------------------------------------------------------
-    # NOTE: original _viz_loop/_setup_figure/_update_* methods are intentionally
-    # kept in the GUI process (see _viz_process_main below) — we don't run them
-    # in the main thread anymore.
-    # -------------------------------------------------------------------------
+    def _forward_path_updates(self) -> bool:
+        """Forward path updates to GUI process.
+        
+        Returns:
+            bool: True if any updates were sent.
+        """
+        sent_any = False
+        try:
+            while True:
+                path_data = self.path_queue.get_nowait()
+                self._proc_queue.put_nowait({'cmd': 'path', 'data': path_data})
+                sent_any = True
+        except (queue.Empty, Exception):
+            pass
+        return sent_any
+
+    def _throttle_forwarder_loop(self, sent_any: bool) -> None:
+        """Throttle the forwarder loop to avoid busy-waiting.
+        
+        Args:
+            sent_any (bool): Whether any updates were sent in this iteration.
+        """
+        if not sent_any:
+            time.sleep(self._forward_interval)
+        else:
+            time.sleep(FORWARDER_SLEEP_INTERVAL)
 
 
 # -------------------------
-# GUI process entry point
+# GUI Process Functions
 # -------------------------
-def _viz_process_main(cmd_queue: mp.Queue):
+
+def _viz_process_main(cmd_queue: mp.Queue) -> None:
+    """Main function for the GUI visualization process.
+    
+    This function runs in a separate process and receives dict messages from
+    the main process to draw the unified visualization using matplotlib in
+    its own main thread.
+    
+    Args:
+        cmd_queue (mp.Queue): Queue for receiving visualization commands.
+        
+    Accepted message formats:
+        {'cmd':'camera', 'img': numpy_rgb_array}
+        {'cmd':'camera_down', 'img': numpy_rgb_array}
+        {'cmd':'depth', 'img': numpy_bgr_array}
+        {'cmd':'lidar', 'data': lidar_data_dict}
+        {'cmd':'path', 'data': path_tuple}
+        {'cmd':'exit'}
     """
-    This function runs in a separate process. It receives dict messages from the main
-    process and draws the unified visualization using matplotlib in its own main thread.
-    Accepted messages:
-      {'cmd':'camera', 'img': numpy_rgb_array}
-      {'cmd':'camera_down', 'img': numpy_rgb_array}
-      {'cmd':'depth', 'img': numpy_bgr_array}
-      {'cmd':'lidar', 'data': lidar_data_dict}
-      {'cmd':'path', 'data': path_tuple}
-      {'cmd':'exit'}
-    """
-    # Import GUI toolkit here (in child process). Avoid setting Agg backend.
-    # matplotlib.use(...) can be set here if desired.
+    # Import GUI toolkit in child process
     try:
         plt.ion()
     except Exception:
         pass
 
-    # internal buffers
-    camera_image = None
-    camera_down_image = None
-    depth_image = None
-    lidar_data = None
-    paths = []
+    # Initialize GUI state
+    gui_state = _initialize_gui_state()
+    fig, axes = _setup_matplotlib_figure()
+    
+    # Main GUI loop
+    _run_gui_main_loop(cmd_queue, gui_state, fig, axes)
+    
+    # Cleanup
+    _cleanup_gui_resources(fig)
 
-    # Setup figure and axes (same layout as original)
+
+def _initialize_gui_state() -> dict[str, Any]:
+    """Initialize the GUI state dictionary.
+    
+    Returns:
+        dict: Initial GUI state with all data buffers set to None.
+    """
+    return {
+        'camera_image': None,
+        'camera_down_image': None,
+        'depth_image': None,
+        'lidar_data': None,
+        'paths': []
+    }
+
+
+def _setup_matplotlib_figure() -> tuple[plt.Figure, dict[str, plt.Axes]]:
+    """Set up the matplotlib figure with all required axes.
+    
+    Returns:
+        tuple: (figure, axes_dict) containing the main figure and axis objects.
+    """
     fig = plt.figure(figsize=(16, 10))
     fig.suptitle('Drone Sensor Visualization', fontsize=16)
     gs = gridspec.GridSpec(2, 3, figure=fig)
 
-    ax_camera = fig.add_subplot(gs[0, 0])
-    ax_camera.set_title('Front Camera')
-    ax_camera.axis('off')
+    axes = {
+        'camera': fig.add_subplot(gs[0, 0]),
+        'camera_down': fig.add_subplot(gs[0, 1]),
+        'depth': fig.add_subplot(gs[0, 2]),
+        'lidar': fig.add_subplot(gs[1, :])
+    }
 
-    ax_camera_down = fig.add_subplot(gs[0, 1])
-    ax_camera_down.set_title('Bottom Camera')
-    ax_camera_down.axis('off')
+    # Configure camera axes
+    for ax_name in ['camera', 'camera_down', 'depth']:
+        axes[ax_name].set_title(ax_name.replace('_', ' ').title())
+        axes[ax_name].axis('off')
 
-    ax_depth = fig.add_subplot(gs[0, 2])
-    ax_depth.set_title('Depth Camera')
-    ax_depth.axis('off')
-
-    ax_lidar = fig.add_subplot(gs[1, :])
-    ax_lidar.set_title('Lidar Map & Path Planning')
-    ax_lidar.set_xlabel('X (m)')
-    ax_lidar.set_ylabel('Y (m)')
-    ax_lidar.set_aspect('equal')
-    ax_lidar.grid(True, alpha=0.3)
+    # Configure lidar axis
+    axes['lidar'].set_title('Lidar Map & Path Planning')
+    axes['lidar'].set_xlabel('X (m)')
+    axes['lidar'].set_ylabel('Y (m)')
+    axes['lidar'].set_aspect('equal')
+    axes['lidar'].grid(True, alpha=0.3)
 
     plt.tight_layout()
+    return fig, axes
 
+
+def _run_gui_main_loop(cmd_queue: mp.Queue, gui_state: dict[str, Any], 
+                      fig: plt.Figure, axes: dict[str, plt.Axes]) -> None:
+    """Run the main GUI event loop.
+    
+    Args:
+        cmd_queue (mp.Queue): Command queue from main process.
+        gui_state (dict): GUI state dictionary.
+        fig (plt.Figure): Matplotlib figure.
+        axes (dict): Dictionary of matplotlib axes.
+    """
     running = True
     last_draw = 0.0
-    draw_interval = 0.05  # aim ~20 FPS (depending on incoming updates)
 
     while running:
-        updated = False
-        # collect all available commands quickly (non-blocking style)
-        try:
-            while True:
-                try:
-                    msg = cmd_queue.get_nowait()
-                except Exception:
-                    # If mp.Queue raises, try small timeout get
-                    try:
-                        msg = cmd_queue.get(timeout=0.01)
-                    except Exception:
-                        msg = None
-
-                if not msg:
-                    break
-
-                c = msg.get('cmd')
-                if c == 'exit':
-                    running = False
-                    break
-                elif c == 'camera':
-                    camera_image = msg.get('img')  # expected RGB
-                    updated = True
-                elif c == 'camera_down':
-                    camera_down_image = msg.get('img')
-                    updated = True
-                elif c == 'depth':
-                    depth_image = msg.get('img')
-                    updated = True
-                elif c == 'lidar':
-                    lidar_data = msg.get('data')
-                    updated = True
-                elif c == 'path':
-                    paths.append(msg.get('data'))
-                    # keep last 5
-                    if len(paths) > 5:
-                        paths.pop(0)
-                    updated = True
-                else:
-                    # ignore unknown
-                    pass
-        except Exception:
-            # ignore queue polling errors (robustness)
-            pass
-
-        # redraw if updated or periodically to keep GUI responsive
+        updated = _process_gui_commands(cmd_queue, gui_state)
+        
+        if updated:
+            running = _check_exit_condition(gui_state)
+            
+        # Redraw if updated or periodically for responsiveness
         now = time.time()
-        if updated or (now - last_draw) >= draw_interval:
-            try:
-                # --- Cameras ---
-                if camera_image is not None:
-                    ax_camera.clear()
-                    ax_camera.imshow(camera_image)
-                    ax_camera.set_title('Front Camera')
-                    ax_camera.axis('off')
-
-                if camera_down_image is not None:
-                    ax_camera_down.clear()
-                    ax_camera_down.imshow(camera_down_image)
-                    ax_camera_down.set_title('Bottom Camera')
-                    ax_camera_down.axis('off')
-
-                if depth_image is not None:
-                    ax_depth.clear()
-                    ax_depth.imshow(depth_image)
-                    ax_depth.set_title('Depth Camera')
-                    ax_depth.axis('off')
-
-                # --- LIDAR / Paths ---
-                ax_lidar.clear()
-                # draw lidar scan
-                if lidar_data:
-                    try:
-                        ranges = lidar_data.get('ranges', [])
-                        angles = lidar_data.get('angles', [])
-                        if ranges and angles and len(ranges) == len(angles):
-                            xs = [r * np.cos(a) for r, a in zip(ranges, angles)]
-                            ys = [r * np.sin(a) for r, a in zip(ranges, angles)]
-                            ax_lidar.scatter(xs, ys, c='lightgray', s=2, alpha=0.5, label='Lidar scan')
-                    except Exception:
-                        pass
-
-                    # room polygon
-                    room_poly = lidar_data.get('room_polygon')
-                    if room_poly is not None:
-                        try:
-                            if not room_poly.is_empty:
-                                px, py = room_poly.exterior.xy
-                                ax_lidar.fill(px, py, alpha=0.1, color='gray')
-                                ax_lidar.plot(px, py, 'k-', linewidth=1, alpha=0.5)
-                        except Exception:
-                            pass
-
-                    # gaps
-                    gaps = lidar_data.get('gaps', [])
-                    try:
-                        for i, gap in enumerate(gaps):
-                            cx, cy = gap.center
-                            ax_lidar.scatter(cx, cy, c='orange', s=100, marker='s',
-                                             edgecolors='red', linewidths=2, label='Gap' if i == 0 else '')
-                    except Exception:
-                        pass
-
-                    # scan_path
-                    scan_path = lidar_data.get('scan_path')
-                    try:
-                        if scan_path is not None and not getattr(scan_path, 'is_empty', False):
-                            px, py = scan_path.xy
-                            ax_lidar.plot(px, py, 'b--', linewidth=1, alpha=0.5, label='Scan path')
-                    except Exception:
-                        pass
-
-                    # waypoints from lidar update
-                    try:
-                        waypoints = lidar_data.get('waypoints', [])
-                        if waypoints:
-                            wx = [wp.x for wp in waypoints]
-                            wy = [wp.y for wp in waypoints]
-                            ax_lidar.scatter(wx, wy, c='cyan', s=30, marker='o', alpha=0.7)
-                    except Exception:
-                        pass
-
-                # draw additional paths forwarded from main process
-                try:
-                    for (path, wps, title, color) in paths:
-                        if path:
-                            parr = np.array(path)
-                            if parr.size:
-                                ax_lidar.plot(parr[:, 0], parr[:, 1], color=color, linewidth=2, label=title, alpha=0.8)
-                                ax_lidar.scatter(parr[0, 0], parr[0, 1], c=color, s=100, marker='o', edgecolors='black', linewidths=2)
-                                ax_lidar.scatter(parr[-1, 0], parr[-1, 1], c=color, s=100, marker='*', edgecolors='black', linewidths=2)
-                        if wps:
-                            try:
-                                wpx = [wp.x for wp in wps]
-                                wpy = [wp.y for wp in wps]
-                                ax_lidar.scatter(wpx, wpy, c=color, s=40, marker='.', alpha=0.6)
-                            except Exception:
-                                # fallback: if wps are already simple dicts
-                                try:
-                                    wpx = [w['x'] for w in wps]
-                                    wpy = [w['y'] for w in wps]
-                                    ax_lidar.scatter(wpx, wpy, c=color, s=40, marker='.', alpha=0.6)
-                                except Exception:
-                                    pass
-                except Exception:
-                    pass
-
-                # draw drone origin
-                ax_lidar.scatter(0, 0, c='blue', s=150, marker='^', label='Drone', zorder=10)
-
-                # axes config
-                ax_lidar.set_aspect('equal')
-                ax_lidar.grid(True, alpha=0.3)
-                ax_lidar.set_xlabel('X (m)')
-                ax_lidar.set_ylabel('Y (m)')
-                ax_lidar.set_title('Lidar Map & Path Planning')
-
-                handles, labels = ax_lidar.get_legend_handles_labels()
-                by_label = dict(zip(labels, handles))
-                if by_label:
-                    ax_lidar.legend(by_label.values(), by_label.keys(), loc='upper right', fontsize=8)
-
-                fig.canvas.draw_idle()
-                fig.canvas.flush_events()
-            except Exception as e:
-                # non-fatal drawing exception: print and continue
-                print(f"[viz proc] draw error: {e}")
-
+        if updated or (now - last_draw) >= DRAW_INTERVAL:
+            _update_visualization(gui_state, fig, axes)
             last_draw = now
 
-        # small sleep to keep CPU reasonable and GUI responsive
-        time.sleep(0.01)
+        time.sleep(GUI_SLEEP_INTERVAL)
 
-    # cleanup
+
+def _process_gui_commands(cmd_queue: mp.Queue, gui_state: dict[str, Any]) -> bool:
+    """Process all available commands from the command queue.
+    
+    Args:
+        cmd_queue (mp.Queue): Command queue to process.
+        gui_state (dict): GUI state to update.
+        
+    Returns:
+        bool: True if any updates were processed.
+    """
+    updated = False
+    
+    try:
+        while True:
+            msg = _get_queue_message(cmd_queue)
+            if not msg:
+                break
+                
+            command = msg.get('cmd')
+            if command == 'exit':
+                gui_state['exit_requested'] = True
+                updated = True
+                break
+            elif command in ['camera', 'camera_down', 'depth']:
+                gui_state[f'{command}_image'] = msg.get('img')
+                updated = True
+            elif command == 'lidar':
+                gui_state['lidar_data'] = msg.get('data')
+                updated = True
+            elif command == 'path':
+                gui_state['paths'].append(msg.get('data'))
+                if len(gui_state['paths']) > MAX_PATHS_STORED:
+                    gui_state['paths'].pop(0)
+                updated = True
+    except Exception:
+        # Ignore queue polling errors for robustness
+        pass
+        
+    return updated
+
+
+def _get_queue_message(cmd_queue: mp.Queue) -> Optional[dict[str, Any]]:
+    """Get a message from the command queue with fallback timeout.
+    
+    Args:
+        cmd_queue (mp.Queue): Queue to get message from.
+        
+    Returns:
+        dict or None: Message dictionary or None if no message available.
+    """
+    try:
+        return cmd_queue.get_nowait()
+    except Exception:
+        try:
+            return cmd_queue.get(timeout=0.01)
+        except Exception:
+            return None
+
+
+def _check_exit_condition(gui_state: dict[str, Any]) -> bool:
+    """Check if exit has been requested.
+    
+    Args:
+        gui_state (dict): GUI state dictionary.
+        
+    Returns:
+        bool: False if exit requested, True to continue running.
+    """
+    return not gui_state.get('exit_requested', False)
+
+
+def _update_visualization(gui_state: dict[str, Any], fig: plt.Figure, axes: dict[str, plt.Axes]) -> None:
+    """Update all visualization components.
+    
+    Args:
+        gui_state (dict): Current GUI state with data.
+        fig (plt.Figure): Matplotlib figure.
+        axes (dict): Dictionary of matplotlib axes.
+    """
+    try:
+        _update_camera_displays(gui_state, axes)
+        _update_lidar_display(gui_state, axes['lidar'])
+        
+        fig.canvas.draw_idle()
+        fig.canvas.flush_events()
+    except Exception as e:
+        print(f"[viz proc] draw error: {e}")
+
+
+def _update_camera_displays(gui_state: dict[str, Any], axes: dict[str, plt.Axes]) -> None:
+    """Update all camera display axes.
+    
+    Args:
+        gui_state (dict): GUI state with image data.
+        axes (dict): Matplotlib axes dictionary.
+    """
+    camera_types = ['camera', 'camera_down', 'depth']
+    
+    for cam_type in camera_types:
+        image_data = gui_state.get(f'{cam_type}_image')
+        if image_data is not None:
+            ax = axes[cam_type]
+            ax.clear()
+            ax.imshow(image_data)
+            ax.set_title(cam_type.replace('_', ' ').title())
+            ax.axis('off')
+
+
+def _update_lidar_display(gui_state: dict[str, Any], lidar_ax: plt.Axes) -> None:
+    """Update the lidar map display with all components.
+    
+    Args:
+        gui_state (dict): GUI state with lidar data.
+        lidar_ax (plt.Axes): Lidar map axis.
+    """
+    lidar_ax.clear()
+    
+    lidar_data = gui_state.get('lidar_data')
+    if lidar_data:
+        _draw_lidar_scan(lidar_ax, lidar_data)
+        _draw_lidar_features(lidar_ax, lidar_data)
+    
+    _draw_paths(lidar_ax, gui_state.get('paths', []))
+    _draw_drone_position(lidar_ax)
+    _configure_lidar_axis(lidar_ax)
+
+
+def _draw_lidar_scan(lidar_ax: plt.Axes, lidar_data: dict[str, Any]) -> None:
+    """Draw the basic lidar scan points.
+    
+    Args:
+        lidar_ax (plt.Axes): Lidar axis to draw on.
+        lidar_data (dict): Lidar scan data.
+    """
+    try:
+        ranges = lidar_data.get('ranges', [])
+        angles = lidar_data.get('angles', [])
+        
+        if ranges and angles and len(ranges) == len(angles):
+            xs = [r * np.cos(a) for r, a in zip(ranges, angles)]
+            ys = [r * np.sin(a) for r, a in zip(ranges, angles)]
+            lidar_ax.scatter(xs, ys, c='lightgray', s=2, alpha=0.5, label='Lidar scan')
+    except Exception:
+        pass
+
+
+def _draw_lidar_features(lidar_ax: plt.Axes, lidar_data: dict[str, Any]) -> None:
+    """Draw additional lidar features like room polygon and gaps.
+    
+    Args:
+        lidar_ax (plt.Axes): Lidar axis to draw on.
+        lidar_data (dict): Lidar feature data.
+    """
+    _draw_room_polygon(lidar_ax, lidar_data.get('room_polygon'))
+    _draw_gaps(lidar_ax, lidar_data.get('gaps', []))
+    _draw_scan_path(lidar_ax, lidar_data.get('scan_path'))
+    _draw_lidar_waypoints(lidar_ax, lidar_data.get('waypoints', []))
+
+
+def _draw_room_polygon(lidar_ax: plt.Axes, room_polygon) -> None:
+    """Draw room boundary polygon if available.
+    
+    Args:
+        lidar_ax (plt.Axes): Lidar axis to draw on.
+        room_polygon: Room polygon object with exterior property.
+    """
+    if room_polygon is None:
+        return
+        
+    try:
+        if not getattr(room_polygon, 'is_empty', True):
+            px, py = room_polygon.exterior.xy
+            lidar_ax.fill(px, py, alpha=0.1, color='gray')
+            lidar_ax.plot(px, py, 'k-', linewidth=1, alpha=0.5)
+    except Exception:
+        pass
+
+
+def _draw_gaps(lidar_ax: plt.Axes, gaps: list) -> None:
+    """Draw detected gaps in the environment.
+    
+    Args:
+        lidar_ax (plt.Axes): Lidar axis to draw on.
+        gaps (list): list of gap objects with center property.
+    """
+    try:
+        for i, gap in enumerate(gaps):
+            cx, cy = gap.center
+            lidar_ax.scatter(cx, cy, c='orange', s=100, marker='s',
+                           edgecolors='red', linewidths=2, 
+                           label='Gap' if i == 0 else '')
+    except Exception:
+        pass
+
+
+def _draw_scan_path(lidar_ax: plt.Axes, scan_path) -> None:
+    """Draw the scanning path if available.
+    
+    Args:
+        lidar_ax (plt.Axes): Lidar axis to draw on.
+        scan_path: Path object with xy property.
+    """
+    if scan_path is None:
+        return
+        
+    try:
+        if not getattr(scan_path, 'is_empty', False):
+            px, py = scan_path.xy
+            lidar_ax.plot(px, py, 'b--', linewidth=1, alpha=0.5, label='Scan path')
+    except Exception:
+        pass
+
+
+def _draw_lidar_waypoints(lidar_ax: plt.Axes, waypoints: list) -> None:
+    """Draw waypoints associated with lidar data.
+    
+    Args:
+        lidar_ax (plt.Axes): Lidar axis to draw on.
+        waypoints (list): list of waypoint objects with x, y properties.
+    """
+    if not waypoints:
+        return
+        
+    try:
+        wx = [wp.x for wp in waypoints]
+        wy = [wp.y for wp in waypoints]
+        lidar_ax.scatter(wx, wy, c='cyan', s=30, marker='o', alpha=0.7)
+    except Exception:
+        pass
+
+
+def _draw_paths(lidar_ax: plt.Axes, paths: list) -> None:
+    """Draw all stored paths on the lidar map.
+    
+    Args:
+        lidar_ax (plt.Axes): Lidar axis to draw on.
+        paths (list): list of path tuples (path, waypoints, title, color).
+    """
+    try:
+        for (path, wps, title, color) in paths:
+            _draw_single_path(lidar_ax, path, wps, title, color)
+    except Exception:
+        pass
+
+
+def _draw_single_path(lidar_ax: plt.Axes, path: list, waypoints: list, 
+                     title: str, color: str) -> None:
+    """Draw a single path with its waypoints.
+    
+    Args:
+        lidar_ax (plt.Axes): Lidar axis to draw on.
+        path (list): Path coordinates.
+        waypoints (list): Associated waypoints.
+        title (str): Path title for legend.
+        color (str): Path color.
+    """
+    if path:
+        parr = np.array(path)
+        if parr.size:
+            lidar_ax.plot(parr[:, 0], parr[:, 1], color=color, linewidth=2, 
+                         label=title, alpha=0.8)
+            _draw_path_markers(lidar_ax, parr, color)
+    
+    if waypoints:
+        _draw_path_waypoints(lidar_ax, waypoints, color)
+
+
+def _draw_path_markers(lidar_ax: plt.Axes, path_array: np.ndarray, color: str) -> None:
+    """Draw start and end markers for a path.
+    
+    Args:
+        lidar_ax (plt.Axes): Lidar axis to draw on.
+        path_array (np.ndarray): Path coordinates as numpy array.
+        color (str): Marker color.
+    """
+    # Start marker
+    lidar_ax.scatter(path_array[0, 0], path_array[0, 1], c=color, s=100, 
+                    marker='o', edgecolors='black', linewidths=2)
+    # End marker
+    lidar_ax.scatter(path_array[-1, 0], path_array[-1, 1], c=color, s=100, 
+                    marker='*', edgecolors='black', linewidths=2)
+
+
+def _draw_path_waypoints(lidar_ax: plt.Axes, waypoints: list, color: str) -> None:
+    """Draw waypoints for a path with fallback for different waypoint formats.
+    
+    Args:
+        lidar_ax (plt.Axes): Lidar axis to draw on.
+        waypoints (list): Waypoint objects or dictionaries.
+        color (str): Waypoint color.
+    """
+    try:
+        # Try waypoint objects first
+        wpx = [wp.x for wp in waypoints]
+        wpy = [wp.y for wp in waypoints]
+        lidar_ax.scatter(wpx, wpy, c=color, s=40, marker='.', alpha=0.6)
+    except Exception:
+        try:
+            # Fallback to dictionary format
+            wpx = [w['x'] for w in waypoints]
+            wpy = [w['y'] for w in waypoints]
+            lidar_ax.scatter(wpx, wpy, c=color, s=40, marker='.', alpha=0.6)
+        except Exception:
+            pass
+
+
+def _draw_drone_position(lidar_ax: plt.Axes) -> None:
+    """Draw the drone position at origin.
+    
+    Args:
+        lidar_ax (plt.Axes): Lidar axis to draw on.
+    """
+    lidar_ax.scatter(0, 0, c='blue', s=150, marker='^', label='Drone', zorder=10)
+
+
+def _configure_lidar_axis(lidar_ax: plt.Axes) -> None:
+    """Configure the lidar axis with proper settings and legend.
+    
+    Args:
+        lidar_ax (plt.Axes): Lidar axis to configure.
+    """
+    lidar_ax.set_aspect('equal')
+    lidar_ax.grid(True, alpha=0.3)
+    lidar_ax.set_xlabel('X (m)')
+    lidar_ax.set_ylabel('Y (m)')
+    lidar_ax.set_title('Lidar Map & Path Planning')
+
+    # Add legend if there are labeled items
+    handles, labels = lidar_ax.get_legend_handles_labels()
+    by_label = dict(zip(labels, handles))
+    if by_label:
+        lidar_ax.legend(by_label.values(), by_label.keys(), 
+                       loc='upper right', fontsize=8)
+
+
+def _cleanup_gui_resources(fig: plt.Figure) -> None:
+    """Clean up GUI resources.
+    
+    Args:
+        fig (plt.Figure): Figure to close.
+    """
     try:
         plt.close(fig)
     except Exception:

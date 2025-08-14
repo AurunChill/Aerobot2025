@@ -1,11 +1,17 @@
-from threading import Thread
+"""
+This file out of docs now!
+"""
+
 import time
+from threading import Thread
+
+from shapely.geometry import LineString
+
 from aerobot_qr_search.mavros_lidar import Gap
 from aerobot_qr_search.drone import Drone
 from aerobot_qr_search.missions.missions import Mission
 from aerobot_qr_search.waypoints import WayPoint, path_to_waypoints
 from aerobot_qr_search.global_local import GlobalLocal
-from shapely.geometry import LineString
 
 
 class DebugMission(Mission):
