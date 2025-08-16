@@ -23,6 +23,7 @@ class Mission(ABC):
         name (str): Name of the mission.
         drone (Drone): Drone instance for hardware interaction.
         waypoints (list[WayPoint]): List of waypoints for the mission.
+        waypoint_counter (int): Current waypoint being executed.
         logger (Logger): Logger instance (set by MissionController).
         is_finished (bool): Flag indicating if the mission is complete.
     """
@@ -37,8 +38,10 @@ class Mission(ABC):
         self.name = name
         self.drone = drone
         self.waypoints: list[WayPoint] = []
-        self.logger = None  # Will be set by MissionController
+        self.waypoint_counter = 0
+        self.logger = None
         self.is_finished = False
+        self.navigation_reset_required = False
 
     def add_waypoint(self, waypoint: WayPoint):
         """Add a single waypoint to the mission.
@@ -61,8 +64,46 @@ class Mission(ABC):
             self.logger.info(f"Added {len(waypoints)} waypoints")
 
     def clear_waypoints(self):
-        """Clear all waypoints from the mission."""
+        """Clear all waypoints and reset the counter."""
+        old_count = len(self.waypoints)
+        old_counter = self.waypoint_counter
         self.waypoints.clear()
+        self.waypoint_counter = 0  
+        self.navigation_reset_required = True
+        
+        if self.logger and (old_count > 0 or old_counter > 0):
+            self.logger.info(f"Cleared {old_count} waypoints, reset counter from {old_counter} to 0")
+
+    def reset_waypoint_counter(self):
+        """Reset waypoint counter to 0."""
+        old_counter = self.waypoint_counter
+        self.waypoint_counter = 0
+        if self.logger and old_counter > 0:
+            self.logger.info(f"Reset waypoint counter from {old_counter} to 0")
+
+    def advance_waypoint_counter(self):
+        """Advance to the next waypoint."""
+        self.waypoint_counter += 1
+        if self.logger:
+            self.logger.info(f"Advanced to waypoint {self.waypoint_counter + 1}")
+
+    def get_current_waypoint(self) -> WayPoint:
+        """Get the current waypoint if valid.
+        
+        If waypoint_counter exceeds available waypoints, returns the last waypoint
+        to maintain position while mission adds new waypoints.
+        
+        Returns:
+            WayPoint: Current waypoint, last waypoint if counter exceeds list, or None if no waypoints.
+        """
+        if not self.waypoints:
+            return None
+        
+        # Если счетчик превышает количество waypoints, возвращаем последний
+        if self.waypoint_counter >= len(self.waypoints):
+            return self.waypoints[-1]  # ✅ Повторяем последний waypoint
+        
+        return self.waypoints[self.waypoint_counter]
 
     def get_waypoint_count(self) -> int:
         """Get the current number of waypoints.
@@ -76,6 +117,7 @@ class Mission(ABC):
     def on_mission_start(self):
         """Called when mission starts - setup mission-specific resources."""
         self.is_finished = False
+        self.waypoint_counter = 0
 
     @abstractmethod
     def on_setpoint_callback(self):

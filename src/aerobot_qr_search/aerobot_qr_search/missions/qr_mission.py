@@ -11,14 +11,16 @@ from   enum import Enum
 import math
 import time
 
-from   shapely.geometry import LineString
+from   shapely.geometry import LineString, Point, Polygon
+from   shapely.affinity import translate, rotate
+from   shapely.ops import unary_union
 
 from   aerobot_qr_search.drone import Drone
 from   aerobot_qr_search.global_local import GlobalLocal
 from   aerobot_qr_search.mavros_lidar import Gap
 from   aerobot_qr_search.missions.missions import Mission
-from   aerobot_qr_search.pathfinder import VoronoiPlanner
-from   aerobot_qr_search.waypoints import WayPoint
+from   aerobot_qr_search.pathfinder import SafePolygonPlanner
+from   aerobot_qr_search.waypoints import WayPoint, waypoints_to_path
 
 
 class QRMissionStatus(Enum):
@@ -47,12 +49,17 @@ class QRMission(Mission):
         B_STEP (float): Step size for boundary following algorithm.
         B_WAYPOINT_DISTANCE (float): Spacing between waypoints in room scan.
         PLANNER_WALL_DIST (float): Safety margin for path planner.
+        GAP_INTERSECT_RADIUS (float): Radius for gap detection intersection.
+        NEW_POINT_RAD_CHECK (float): Value of old waypoint radius is in new waypoint.
+        PLANNER_WAYPOINT_SPACING (float): Spacing between waypoints in path planner.
         status (QRMissionStatus): Current mission state.
-        scan_cartesian (list[tuple[float, float]]): Cartesian points from scan.
         room_gaps (list[Gap]): Detected room gaps.
         last_room_gaps (list[Gap]): Gaps from previous room.
         gap_idx (int): Current gap index being processed.
         room_waypoints (list[WayPoint]): Waypoints from room boundary.
+        prev_room_polygon (Polygon): Previous scan polygon in global coords
+        cur_room_polygon (Polygon): Current scan polygon in global coords
+        combined_room_polygon (Polygon): Combined scan polygon (Full room polygon)
         room_last_waypoint (WayPoint): Last waypoint in room boundary.
         safe_path_to_last (list[WayPoint]): Safe path to last waypoint.
         scan_position (object): Position during scan for coordinate conversion.
@@ -81,10 +88,13 @@ class QRMission(Mission):
 
     FLIGHT_Z = 2  # Flight height for search
     PATH_WAIT = 0  # Seconds to wait on each waypoint of the roomscan's path
-    B_WALL_DISTANCE = 1
-    B_STEP = 1.5  # Step size for roomscan
+    B_WALL_DISTANCE = 1  # Distance from walls during qr floor search
+    B_STEP = 1.15  # Step size for roomscan
     B_WAYPOINT_DISTANCE = 0.75  # Distance between roomscan waypoints
-    PLANNER_WALL_DIST = 1.65
+    PLANNER_WALL_DIST = 2 # Safety margin for path planner
+    GAP_INTERSECT_RADIUS = 1.75 # Safety margin for gap detection
+    NEW_POINT_RAD_CHECK = 1.5 # Value of old waypoint radius is in new waypoint
+    PLANNER_WAYPOINT_SPACING = 2.5 # Spacing between waypoints in path planner
 
     def __init__(self, drone: Drone):
         """Initialize QR mission with drone reference.
@@ -96,12 +106,14 @@ class QRMission(Mission):
         self.status: QRMissionStatus = None
 
         # Room data
-        self.scan_cartesian: list[tuple[float, float]] = []
         self.room_gaps: list[Gap] = []
         self.last_room_gaps: list[Gap] = []
         self.gap_idx = None
         self.room_waypoints = []
         self.room_last_waypoint: WayPoint = None
+        self.prev_room_polygon = None  # Previous scan polygon in global coords
+        self.cur_room_polygon = None   # Current scan polygon in global coords
+        self.combined_room_polygon = None # Combined scan polygon
         self.safe_path_to_last: list[WayPoint] = []
 
         # Scan position for coordinate conversion
@@ -155,15 +167,14 @@ class QRMission(Mission):
                 if self.drone.camera_down.last_qr_data:
                     qr_value = self.drone.camera_down.last_qr_data[0]
                     if qr_value and qr_value != self.qr_bottom_value:
-                        # Process it now if it's new
-                        if self._validate_floor_qr(qr_value):
+                        qr_data = self.drone.camera_down.get_qr_with_offset()
+                        if self._validate_floor_qr(qr_data):
                             self.qr_bottom_value = qr_value
                             self.qr_path.append(qr_value)
                             self.logger.info(f"Floor QR detected via periodic check: {qr_value}")
-                            self.waypoints = []
-                            self._start_gap_search(0)
+                            self.gap_idx = 0
+                            self._prepare_gap_approach(self.gap_idx)
                 self._last_qr_clear_time = time.time()
-
         if self.status == QRMissionStatus.MOVE_TO_GAP:
             self._check_gap_qr()
         elif self.status == QRMissionStatus.FIND_LAND:
@@ -195,6 +206,12 @@ class QRMission(Mission):
             case _:
                 self.logger.error(f"Unknown status: {self.status}")
 
+        cur_pos = self.drone.loc_pos_sensor.get_position()
+        cur_waypoint = self.get_current_waypoint()
+        self.logger.error(f'Status: {self.status}')
+        self.logger.error(f'I am at ({cur_pos.x : .2f}, {cur_pos.y : .2f}, {cur_pos.z : .2f})')
+        self.logger.error(f'I am flyint at {cur_waypoint.x : .2f}, {cur_waypoint.y : .2f}, {cur_waypoint.z : .2f}')
+
     def on_mission_complete(self):
         """Called when mission completes."""
         self.logger.info('QR Mission completed')
@@ -209,10 +226,13 @@ class QRMission(Mission):
         Args:
             wp_idx (int): Current waypoint index.
         """
+        # Wait for drone to settle before scanning
         if not self.drone.is_stable():
             return
         if self.drone.visualizer:
             self.drone.visualizer.clear_paths()
+
+        # Scan room
         room_data = self._define_short_path()
         if not room_data:
             self._initiate_landing("Room scan failed")
@@ -220,6 +240,8 @@ class QRMission(Mission):
         prev_gaps_count = len(self.room_gaps)
         prev_waypoints_count = len(self.room_waypoints)
         self._process_room_data(room_data)
+
+        # Check if any new gaps or waypoints were found
         new_gaps = len(self.room_gaps) - prev_gaps_count
         new_waypoints = len(self.room_waypoints) - prev_waypoints_count
         added_any = (new_gaps > 0) or (new_waypoints > 0)
@@ -227,19 +249,17 @@ class QRMission(Mission):
             self.is_rescan = False
             if not added_any:
                 self.logger.info("No new gaps/waypoints found, performing fresh scan")
+                self._reset_scan_data()
                 self.status = QRMissionStatus.ROOM_SCAN
                 return
             else:
                 self.logger.info(f"New gaps({new_gaps})/waypoints({new_waypoints}) found, rescan complete")
-        # Check if we have waypoints to execute
-        if not self.waypoints or len(self.waypoints) == 0:
-            # If no waypoints were added (all were duplicates), reset and try again
-            self.logger.info("No waypoints to execute, resetting scan data")
-            self._reset_scan_data()
-            return
 
-        if self.qr_bottom_value is not None:
+        # If there are new gaps, start gap search
+        if self.qr_bottom_value is not None and new_gaps > 0:
             self._prepare_gap_approach(wp_idx)
+        elif self.qr_bottom_value is not None and new_gaps == 0:
+            self._start_rescan_movement()
         else:
             self.status = QRMissionStatus.QR_FLOOR_SEARCH
 
@@ -249,8 +269,9 @@ class QRMission(Mission):
         Args:
             wp_idx (int): Current waypoint index.
         """
-        if self._is_search_complete(wp_idx):
-            self._restart_room_scan()
+        if wp_idx == self.get_waypoint_count() - 1:
+            self.status = QRMissionStatus.ROOM_SCAN
+            self.is_rescan = True
         elif self._check_floor_qr_detected():
             self._start_gap_search(wp_idx)
 
@@ -261,13 +282,13 @@ class QRMission(Mission):
             wp_idx (int): Current waypoint index.
         """
         waypoints_for_gap = self.gap_waypoints_count
-        current_wp_in_gap = wp_idx - (len(self.waypoints) - waypoints_for_gap)
+        current_wp_in_gap = wp_idx - (self.get_waypoint_count() - waypoints_for_gap)
 
         if current_wp_in_gap >= waypoints_for_gap - 1:
             # We're at the final waypoint
             self.gap_final_waypoint_reached = True
             self.logger.info(f"Reached final waypoint for gap {self.gap_idx}, waiting for QR...")
-            if not self._is_gap_check_started():
+            if self.gap_check_start_time is None:
                 self._start_gap_check()
             if self._is_gap_check_complete():
                 self._process_gap_check_result()
@@ -291,6 +312,7 @@ class QRMission(Mission):
         if wp_idx == self.get_waypoint_count() - 1:
             self.logger.info("Reached rescan position, starting new scan")
             self.status = QRMissionStatus.ROOM_SCAN
+            self.logger.info("Added scan trigger waypoint to initiate room scan")
 
     def _process_on_find_land(self, wp_idx: int):
         """Process finding landing zone.
@@ -367,7 +389,10 @@ class QRMission(Mission):
             b_angle=angle,
             b_step=self.B_STEP,
             waypoint_spacing=self.B_WAYPOINT_DISTANCE
-        ) for angle in [init_angle, init_angle + 90]]
+        ) for angle in [
+            init_angle, init_angle + 45, init_angle + 90, 
+            init_angle - 45, init_angle - 90
+        ]]
         min_idx = -1
         for i, data in enumerate(results):
             if min_idx == -1:
@@ -386,51 +411,86 @@ class QRMission(Mission):
         """
         distances, angles, scaned_gaps, room_polygon, path, waypoints = room_data
         self.drone.visualizer.update_lidar(distances, angles, scaned_gaps, room_polygon, path, waypoints)
+        self.logger.error(f"RANGES: {distances}")
+        self.logger.error(f"ANGLES: {angles}")
+
+        # Update room polygon
+        if room_polygon and not room_polygon.is_empty:
+            # Convert polygon to global coordinates
+            global_polygon = rotate(room_polygon, self.scan_yaw_enu, origin=(0, 0), use_radians=False)
+            global_polygon = translate(global_polygon, xoff=self.scan_position.x, yoff=self.scan_position.y)
+            
+            # Update polygon storage
+            if self.cur_room_polygon:
+                self.prev_room_polygon = self.cur_room_polygon
+            self.cur_room_polygon = global_polygon
+            
+            # Update combined polygon (объединение всех сканов)
+            if self.combined_room_polygon is None:
+                self.combined_room_polygon = global_polygon
+            else:
+                # Unify polygons
+                self.combined_room_polygon = unary_union([self.combined_room_polygon, global_polygon])
+
+        # Update scan data
         self.room_ranges = distances
         self.room_angles = angles
-        cartesians = GlobalLocal.get_cartesian_points(ranges=distances, angles=angles)
-        self.scan_cartesian = []
-        for cartesian in cartesians:
-            x, y = cartesian
-            self.scan_cartesian.append(
-                GlobalLocal.local_to_global_at_position(
-                    local_x=x, local_y=y,
-                    position_x=self.scan_position.x, position_y=self.scan_position.y,
-                    yaw_enu_deg=self.scan_yaw_enu
-                )
-            )
+
+        # Convert waypoints
         yaw_enu = self.drone.imu_sensor.get_yaw_ENU()
         position = self.drone.loc_pos_sensor.get_position()
         waypoints = GlobalLocal.convert_waypoints_to_global(
             waypoints=waypoints, yaw_enu_deg=yaw_enu, position_xy=(position.x, position.y)
         )
         path, waypoints = self._define_begin_of_path(path, waypoints)
+
         # Process gaps
         self._update_room_gaps(scaned_gaps)
         # Process waypoints
         waypoints = self._update_room_waypoints(waypoints)
 
-        # Send to visualizer if available (already done in lidar.get_room_data)
-        # Data is automatically sent when get_room_data is called
-
     def _define_begin_of_path(self, path: LineString, waypoints: list[WayPoint]):
-        """Define start and end of path.
-
+        """Determine optimal traversal direction for path based on proximity.
+        
+        Decides whether to traverse the path from start to end or in reverse,
+        based on which endpoint is closer to the current position (for first scan)
+        or existing room waypoints (for subsequent scans). This ensures the drone
+        takes the shortest route to begin scanning.
+        
         Args:
-            path (LineString): Original path geometry.
-            waypoints (list[WayPoint]): List of waypoints.
-
+            path (LineString): Original path geometry from room scanning.
+            waypoints (list[WayPoint]): List of waypoints along the path.
+            
         Returns:
-            tuple: Updated path and waypoints.
+            tuple: (path, waypoints) - potentially reversed for optimal traversal.
         """
-        position = self.drone.loc_pos_sensor.get_position()
+        if not waypoints:
+            return path, waypoints
+            
         start, end = waypoints[0], waypoints[-1]
-        start_dist = start.dist_to(position.x, position.y, position.z)
-        end_dist = end.dist_to(position.x, position.y, position.z)
-        if start_dist > end_dist:
-            waypoints = waypoints[::-1]
-            path = path.reverse()
-        return path, waypoints
+        should_reverse = False
+        
+        if not self.room_waypoints:
+            # First scan: choose based on distance from current position
+            position = self.drone.loc_pos_sensor.get_position()
+            start_dist = start.dist_to(position.x, position.y, position.z)
+            end_dist = end.dist_to(position.x, position.y, position.z)
+            should_reverse = start_dist > end_dist
+        else:
+            # Subsequent scans: choose based on total distance from existing waypoints
+            start_dist = sum([old_point.dist_to(start.x, start.y, start.z) 
+                            for old_point in self.room_waypoints])
+            end_dist = sum([old_point.dist_to(end.x, end.y, end.z) 
+                        for old_point in self.room_waypoints])
+            should_reverse = start_dist > end_dist
+        
+        if should_reverse:
+            # Reverse both path and waypoints
+            reversed_path = LineString(list(path.coords)[::-1])
+            reversed_waypoints = waypoints[::-1]
+            return reversed_path, reversed_waypoints
+        else:
+            return path, waypoints
 
     def _update_room_gaps(self, scaned_gaps: list[Gap]):
         """Update room gaps list with new detections.
@@ -491,7 +551,8 @@ class QRMission(Mission):
         Args:
             global_waypoints (list[WayPoint]): New global waypoints to add.
         """
-        new_points = [wp for wp in global_waypoints if self._is_new_waypoint(wp)]
+        filtered_points = self._filter_by_poly_entry(global_waypoints)
+        new_points = [wp for wp in filtered_points if self._is_new_waypoint(wp)]
         if new_points:
             self.room_last_waypoint = new_points[-1]
             self.room_waypoints.extend(new_points)
@@ -578,8 +639,7 @@ class QRMission(Mission):
         if not local_offset:
             return
         self.logger.info("Aborting current search path, switching to alignment")
-        self.waypoints.clear()
-        self.waypoints = []
+        self.clear_waypoints()
         self._add_offset_waypoint(offset_x=local_offset[0], offset_y=local_offset[1])
         self.status = QRMissionStatus.ALIGN_TO_LAND
 
@@ -623,7 +683,8 @@ class QRMission(Mission):
             return False
 
         # Validate QR position
-        if not self._validate_floor_qr(qr_value):
+        qr_data = self.drone.camera_down.get_qr_with_offset()
+        if not self._validate_floor_qr(qr_data):
             self.logger.debug(f"QR '{qr_value}' failed validation")
             return False
 
@@ -636,93 +697,101 @@ class QRMission(Mission):
         self.drone.camera_down.last_qr_data = None
         return True
 
-    def _validate_floor_qr(self, qr_value: str) -> bool:
-        """Decide if floor QR is inside current room.
-
-        Rules:
-        1) If QR is noticeably closer than nearest gap center => inside.
-        2) Else if QR direction matches gap direction and QR is closer than that gap point => inside.
-        3) Else do an occlusion (ray) test against lidar points: if any obstacle point lies near
-            the segment drone->QR and is closer than QR -> consider QR outside/behind gap.
-        4) Otherwise treat as outside.
-
+    def _validate_floor_qr(self, qr_data: tuple[str, tuple[float, float]]) -> bool:
+        """Check if floor QR is inside current room using triangle geometry.
+        
+        Check if QR is too close to drone position. If so, accept it. Otherwise,
+        create a triangle from drone position through gap endpoints and check if
+        QR is within this triangle (meaning it's behind the gap).
+        
         Args:
-            qr_value (str): Detected QR value.
-
+            qr_data (tuple): Tuple of (qr_value, local_offset) where local_offset 
+                            is (forward, right) in local coordinates.
+        
         Returns:
-            bool: True if QR is inside room, False otherwise.
+            bool: True if QR is inside room, False if behind gap.
         """
-        # get qr offset (forward, right) and compute global coord
-        value, local_offset = self.drone.camera_down.get_qr_with_offset()
+        qr_value, local_offset = qr_data
+        
         if not local_offset:
-            return True  # cannot decide -> accept conservatively
-        # drone global position
+            return True  # Cannot decide -> accept conservatively
+            
+        # Drone global position
         pos = self.drone.loc_pos_sensor.get_position()
         yaw = self.drone.imu_sensor.get_yaw_ENU()
-        repair_coef = 1.35
-        # compute QR global coordinates
+        
+        # Compute QR global coordinates
         qr_off_x, qr_off_y = local_offset  # forward, right (local)
         qr_global_x, qr_global_y = GlobalLocal.local_to_global_offset(
-            local_forward=qr_off_x * repair_coef,
-            local_right=qr_off_y * repair_coef,
+            local_forward=qr_off_x,
+            local_right=qr_off_y,
             yaw_enu_deg=yaw
         )
         qr_global_x += pos.x
         qr_global_y += pos.y
-        # if no known gaps -> accept (no evidence it's behind one)
+        
+        # If no gaps -> accept
         if not self.room_gaps:
             self.logger.debug("No known gaps -> accepting QR as in-room")
             return True
-        def vec_info(px, py):
-            vx = px - pos.x
-            vy = py - pos.y
-            dist = math.hypot(vx, vy)
-            ang = math.degrees(math.atan2(vy, vx))
-            return vx, vy, dist, ang
-        vx_qr, vy_qr, dist_qr, ang_qr = vec_info(qr_global_x, qr_global_y)
-        nearest_gap = None
+            
+        # Find nearest gap
+        qr_dist = math.hypot(qr_global_x - pos.x, qr_global_y - pos.y)
         min_gap_dist = float('inf')
-        for g in self.room_gaps:
-            try:
-                gx, gy = g.center
-            except Exception:
-                gx, gy = getattr(g, 'x1', 0.0), getattr(g, 'y1', 0.0)
-            d = math.hypot(gx - pos.x, gy - pos.y)
-            if d < min_gap_dist:
-                min_gap_dist = d
-                nearest_gap = g
-        if nearest_gap is None:
-            self.logger.warning("No nearest gap found -> accepting QR")
+        nearest_gap = None
+        
+        for gap in self.room_gaps:
+            gap_center_x, gap_center_y = gap.center
+            gap_dist = math.hypot(gap_center_x - pos.x, gap_center_y - pos.y)
+            if gap_dist < min_gap_dist:
+                min_gap_dist = gap_dist
+                nearest_gap = gap
+        
+        if not nearest_gap:
             return True
-        # prepare candidate points for gap: center + endpoints if available
-        candidates = []
-        candidates.append(nearest_gap.center)
-        candidates.append((nearest_gap.x1, nearest_gap.y1))
-        candidates.append((nearest_gap.x2, nearest_gap.y2))
-        # thresholds (tune these)
-        angle_thresh = 45.0          # degrees
-        distance_margin = 0.25       # meters (QR must be this much closer than gap to be 'inside')
-        occlusion_dist_thresh = 0.12 # meters: how close a lidar point must be to segment to count as blocking
-        # Rule 1: if QR significantly closer than gap center -> accept
-        if dist_qr + distance_margin < min_gap_dist:
-            self.logger.warning(f"QR '{qr_value}' accepted. dist_qr={dist_qr:.2f} < gap_center={min_gap_dist:.2f}. Angles: ang_qr={math.degrees(math.atan2(vy_qr, vx_qr)):.1f}°, ang_gap={math.degrees(math.atan2(nearest_gap.y2 - nearest_gap.y1, nearest_gap.x2 - nearest_gap.x1)):.1f}°")
+            
+        # Rule 1: If QR is closer than gap -> it's inside room
+        if qr_dist < min_gap_dist:
+            self.logger.info(f"QR '{qr_value}' accepted - closer than gap (QR dist: {qr_dist:.2f}, gap dist: {min_gap_dist:.2f})")
             return True
-        # Rule 2: angle + distance check vs candidates (center/endpoints)
-        for (gx, gy) in candidates:
-            _, _, dist_gap_pt, ang_gap_pt = vec_info(gx, gy)
-            # dot test: require same general hemisphere
-            dot = vx_qr * (gx - pos.x) + vy_qr * (gy - pos.y)
-            if dot <= 0:
-                # roughly opposite direction -> skip this candidate
-                continue
-            # normalized angular difference to [-180, 180]
-            diff = (ang_qr - ang_gap_pt + 180.0) % 360.0 - 180.0
-            if abs(diff) <= angle_thresh and dist_qr + distance_margin < dist_gap_pt:
-                self.logger.info(f"QR '{qr_value}' accepted by angle+distance: ang_diff={diff:.1f}°, dist_qr={dist_qr:.2f}, gap_pt={dist_gap_pt:.2f}")
-                return True
-        # fallback: cannot prove it's inside -> treat as outside
-        self.logger.warning(f"QR '{qr_value}' likely OUTSIDE or behind a gap (dist_qr={dist_qr:.2f}, nearest gap dist={min_gap_dist:.2f}) Angles: ang_qr={math.degrees(math.atan2(vy_qr, vx_qr)):.1f}°, ang_gap={math.degrees(math.atan2(nearest_gap.y2 - nearest_gap.y1, nearest_gap.x2 - nearest_gap.x1)):.1f}°")
-        return False
+            
+        # Rule 2: Check if QR is in triangle formed by drone and extended gap endpoints
+        # Create vectors from drone to gap endpoints
+        v1_x = nearest_gap.x1 - pos.x
+        v1_y = nearest_gap.y1 - pos.y
+        v2_x = nearest_gap.x2 - pos.x
+        v2_y = nearest_gap.y2 - pos.y
+        
+        # Normalize and extend vectors by 10 meters
+        v1_len = math.hypot(v1_x, v1_y)
+        v2_len = math.hypot(v2_x, v2_y)
+        
+        if v1_len > 0 and v2_len > 0:
+            # Extended points
+            extend_distance = 10.0
+            p1_x = pos.x + v1_x * (1 + extend_distance / v1_len)
+            p1_y = pos.y + v1_y * (1 + extend_distance / v1_len)
+            p2_x = pos.x + v2_x * (1 + extend_distance / v2_len)
+            p2_y = pos.y + v2_y * (1 + extend_distance / v2_len)
+            
+            # Check if QR is inside triangle using cross products
+            def sign(px, py, ax, ay, bx, by):
+                return (px - bx) * (ay - by) - (ax - bx) * (py - by)
+            
+            d1 = sign(qr_global_x, qr_global_y, pos.x, pos.y, p1_x, p1_y)
+            d2 = sign(qr_global_x, qr_global_y, p1_x, p1_y, p2_x, p2_y)
+            d3 = sign(qr_global_x, qr_global_y, p2_x, p2_y, pos.x, pos.y)
+            
+            has_neg = (d1 < 0) or (d2 < 0) or (d3 < 0)
+            has_pos = (d1 > 0) or (d2 > 0) or (d3 > 0)
+            
+            # If point is inside triangle, it's behind the gap
+            if not (has_neg and has_pos):
+                self.logger.warning(f"QR '{qr_value}' is behind gap (inside detection triangle)")
+                return False
+                
+        self.logger.info(f"QR '{qr_value}' accepted - in room")
+        return True
 
     # ==================== GAP NAVIGATION ====================
 
@@ -732,7 +801,7 @@ class QRMission(Mission):
         Args:
             wp_idx (int): Current waypoint index.
         """
-        self.waypoints = []
+        self.clear_waypoints()
         self._add_gap_waypoints(gap_index=self.gap_idx)
         self.status = QRMissionStatus.MOVE_TO_GAP
 
@@ -742,10 +811,9 @@ class QRMission(Mission):
         Args:
             wp_idx (int): Current waypoint index.
         """
-        if self.gaps_before_rescan > 0 and len(self.room_gaps) > self.gaps_before_rescan:
-            self.gap_idx = self.gaps_before_rescan
-        else:
+        if self.gap_idx is None:
             self.gap_idx = 0
+
         self._add_gap_waypoints(self.gap_idx)
         self.status = QRMissionStatus.MOVE_TO_GAP
         self.logger.info(f'Floor QR detected: {self.qr_bottom_value}. Starting from gap #{self.gap_idx}')
@@ -779,7 +847,7 @@ class QRMission(Mission):
 
     def _fly_through_gap(self):
         """Fly through the current gap."""
-        self.waypoints = []
+        self.clear_waypoints()
         through_gap_wp = self.current_gap_approach_points[1]
         self.add_waypoint(through_gap_wp)
         self.status = QRMissionStatus.MOVE_THROUGH_GAP
@@ -800,7 +868,7 @@ class QRMission(Mission):
 
     def _start_rescan_movement(self):
         """Start moving to rescan position."""
-        self.logger.warning("All gaps checked. Moving to rescan position.")
+        self.logger.warning("Rescaning room")
         self.safe_path_to_last = self._create_safe_path_to_last(self.room_waypoints)
         if not self.safe_path_to_last:
             return
@@ -814,7 +882,7 @@ class QRMission(Mission):
 
     def _start_landing_search(self):
         """Start searching for landing zone."""
-        self.waypoints = []
+        self.clear_waypoints()
         self.status = QRMissionStatus.FIND_LAND
 
     def _search_landing_area(self):
@@ -860,7 +928,7 @@ class QRMission(Mission):
             relative_yaw_deg=0.0,
             hold_time_seconds=1.0
         )
-        self.waypoints = []
+        self.clear_waypoints()
         self.add_waypoint(land_waypoint)
         self.status = QRMissionStatus.LANDING
 
@@ -869,12 +937,14 @@ class QRMission(Mission):
     def _reset_room_data(self):
         """Reset all room data after passing through gap."""
         self.last_room_gaps = self.room_gaps
-        self.scan_cartesian = []
         self.room_gaps = []
         self.is_rescan = False
         self.gaps_before_rescan = 0
         self.room_last_waypoint = None
         self.room_waypoints = []
+        self.prev_room_polygon = None
+        self.cur_room_polygon = None
+        self.combined_room_polygon = None
         self.safe_path_to_last = []
         self.gap_qr_by_idx.clear()
         self.qr_bottom_value = None
@@ -889,22 +959,6 @@ class QRMission(Mission):
         """Continue exploring after gap."""
         self.status = QRMissionStatus.ROOM_SCAN
         self.logger.info(f"Finished gap {self.gap_idx}. QR sequence: {self.qr_path}")
-
-    def _restart_room_scan(self):
-        """Restart room scanning."""
-        self.logger.warning('All path points completed. Restarting scan')
-        # Clear old waypoints to force fresh scan
-        self.waypoints = []
-        self._reset_scan_data()
-        self.status = QRMissionStatus.ROOM_SCAN
-        position = self.drone.loc_pos_sensor.get_position()
-        self.add_waypoint(WayPoint(
-            x=position.x,
-            y=position.y,
-            z=self.FLIGHT_Z,
-            relative_yaw_deg=0.0,
-            hold_time_seconds=1.0
-        ))
 
     # ==================== HELPER METHODS ====================
 
@@ -927,25 +981,6 @@ class QRMission(Mission):
             relative_yaw_deg=0, hold_time_seconds=1.0
         ))
 
-    def _is_search_complete(self, wp_idx: int):
-        """Check if floor search is complete.
-
-        Args:
-            wp_idx (int): Current waypoint index.
-
-        Returns:
-            bool: True if search complete, False otherwise.
-        """
-        return wp_idx == self.get_waypoint_count() - 1
-
-    def _is_gap_check_started(self):
-        """Check if gap check has started.
-
-        Returns:
-            bool: True if started, False otherwise.
-        """
-        return self.gap_check_start_time is not None
-
     def _is_gap_check_complete(self):
         """Check if gap check is complete.
 
@@ -953,7 +988,7 @@ class QRMission(Mission):
             bool: True if complete, False otherwise.
         """
         if self.gap_idx > len(self.room_gaps) - 1:
-            return False
+            return True
         if self.gap_qr_found_early:
             return True
         detected_qr = self.gap_qr_by_idx.get(self.gap_idx)
@@ -989,7 +1024,7 @@ class QRMission(Mission):
             bool: True if should search, False otherwise.
         """
         return (not self.room_last_waypoint or
-                self.waypoints[wp_idx] == self.room_last_waypoint)
+                self.get_current_waypoint() == self.room_last_waypoint)
 
     def _is_new_gap(self, new_gap: Gap):
         """Check if gap is new.
@@ -1004,7 +1039,7 @@ class QRMission(Mission):
         if self.last_room_gaps:
             check_gaps.extend(self.last_room_gaps)
         for existing_gap in check_gaps:
-            if new_gap.in_range(other=existing_gap, radius=1.75):
+            if new_gap.in_range(other=existing_gap, radius=self.GAP_INTERSECT_RADIUS):
                 return False
         return True
 
@@ -1018,7 +1053,7 @@ class QRMission(Mission):
             bool: True if new, False if duplicate.
         """
         for existing in self.room_waypoints:
-            if waypoint.in_range(other=existing, radius=1.75, axes='xy'):
+            if waypoint.in_range(other=existing, radius=self.NEW_POINT_RAD_CHECK, axes='xy'):
                 return False
         return True
 
@@ -1038,70 +1073,95 @@ class QRMission(Mission):
 
     def _add_gap_waypoints(self, gap_index: int):
         """Add waypoints to approach gap.
-
+        
         Args:
             gap_index (int): Index of gap to approach.
         """
         if gap_index >= len(self.room_gaps):
             self.logger.error(f"Gap index {gap_index} out of range")
             return
+            
         gap = self.room_gaps[gap_index]
         self.logger.info(f"Approaching gap {gap_index}: center ({gap.center[0]:.2f}, {gap.center[1]:.2f})")
 
-        point1, point2 = gap.find_approach_points(self.gap_approach_distance)
-        target_point, farther_point = self._choose_approach_points(point1, point2)
-
-        approach_waypoint = self._create_approach_waypoint(target_point, farther_point)
-        planner = VoronoiPlanner(
-            obstacle_points=self.scan_cartesian,
-            safety_margin=self.PLANNER_WALL_DIST,
-            sample_step=5
+        cur_pos = self.drone.loc_pos_sensor.get_position()
+        planner = SafePolygonPlanner(
+            room_polygon=self.combined_room_polygon,
+            safety_margin=self.PLANNER_WALL_DIST
         )
-        position = self.drone.loc_pos_sensor.get_position()
         start_waypoint = WayPoint(
-            x=position.x, y=position.y, z=self.FLIGHT_Z,
+            x=cur_pos.x, y=cur_pos.y, z=self.FLIGHT_Z,
             relative_yaw_deg=0.0, hold_time_seconds=1.0
         )
+
+        _, center_gap_waypoints = planner.find_path(
+            start=start_waypoint,
+            goal=WayPoint(
+                x=gap.center[0], y=gap.center[1], z=self.FLIGHT_Z, 
+                relative_yaw_deg=0.0, hold_time_seconds=0
+            )
+        )
+        
+        point1, point2 = gap.find_approach_points(self.gap_approach_distance)
+        target_point, farther_point = self._choose_approach_points(
+            point1, point2, 
+            gap_center_waypoints=center_gap_waypoints
+        )
+        approach_waypoint, farther_waypoint = self._create_target_farther_waypoints(target_point, farther_point)
+        self.current_gap_approach_points = [approach_waypoint, farther_waypoint]
+        
         path, waypoints = planner.find_path(
             start=start_waypoint,
             goal=approach_waypoint,
+            waypoint_spacing=self.PLANNER_WAYPOINT_SPACING
         )
+        
+        # If planner fails, fallback to direct path
+        if not waypoints:
+            self.logger.warning("SafePolygonPlanner failed, using direct path")
+            waypoints = [start_waypoint, approach_waypoint]
+            path = [
+                (start_waypoint.x, start_waypoint.y),
+                (approach_waypoint.x, approach_waypoint.y)
+            ]
+        
         # Track gap waypoints count
         self.gap_waypoints_count = len(waypoints) if waypoints else 1
         self.gap_final_waypoint_reached = False
         self.gap_oriented = False
         self.logger.info(f"Gap path has {self.gap_waypoints_count} waypoints")
+        
         # Send path to visualizer
         if self.drone.visualizer and path:
+            local_waypoints = GlobalLocal.convert_waypoints_to_local(
+                waypoints=waypoints,
+                origin_x=self.scan_position.x, origin_y=self.scan_position.y,
+                origin_yaw_enu_deg=self.scan_yaw_enu
+            )
+            local_path = waypoints_to_path(waypoints=local_waypoints)
             self.drone.visualizer.add_path(
-                path, waypoints,
+                local_path, local_waypoints,
                 title=f"Path to gap {gap_index}",
-                color='green'
-        )
+                color='red'
+            )
+        
         self.logger.warning(f"PATH PLANNED WAYPOINTS ({len(waypoints)})")
         [self.logger.warning(str(waypoint)) for waypoint in waypoints]
         self.logger.warning(f"APPROACH WAYPOINT ({approach_waypoint})")
+        
         if waypoints:
-            waypoints = waypoints
             self.add_waypoints(waypoints)
         else:
             # Fallback to direct approach
             self.add_waypoint(approach_waypoint)
             self.gap_waypoints_count = 1
 
-        self.current_gap_approach_points = (
-            approach_waypoint,
-            WayPoint(
-                x=farther_point[0],
-                y=farther_point[1],
-                z=self.FLIGHT_Z,
-                relative_yaw_deg=0.0,
-                hold_time_seconds=1.0
-            )
-        )
         self.logger.warning(f"Gap {gap_index}: Flying to ({target_point[0]:.2f}, {target_point[1]:.2f})")
-
-    def _choose_approach_points(self, point1, point2):
+        
+    def _choose_approach_points(
+            self, point1: tuple, point2: tuple, 
+            gap_center_waypoints: list[WayPoint]
+        ) -> tuple[tuple[float, float], tuple[float, float]]:
         """Choose closer and farther approach points.
 
         Args:
@@ -1111,16 +1171,16 @@ class QRMission(Mission):
         Returns:
             tuple: (closer_point, farther_point)
         """
-        current_pos = self.drone.loc_pos_sensor.get_position()
-        dist1 = math.sqrt((point1[0] - current_pos.x)**2 + (point1[1] - current_pos.y)**2)
-        dist2 = math.sqrt((point2[0] - current_pos.x)**2 + (point2[1] - current_pos.y)**2)
+        dist_point = gap_center_waypoints[-2]
+        dist1 = math.sqrt((point1[0] - dist_point.x)**2 + (point1[1] - dist_point.y)**2)
+        dist2 = math.sqrt((point2[0] - dist_point.x)**2 + (point2[1] - dist_point.y)**2)
 
         if dist1 <= dist2:
             return point1, point2
         else:
             return point2, point1
 
-    def _create_approach_waypoint(self, target_point, farther_point):
+    def _create_target_farther_waypoints(self, target_point, farther_point) -> tuple[WayPoint, WayPoint]:
         """Create waypoint for gap approach.
 
         Args:
@@ -1128,7 +1188,7 @@ class QRMission(Mission):
             farther_point (tuple): Farther point for orientation.
 
         Returns:
-            WayPoint: Approach waypoint with orientation.
+            tuple [WayPoint, WayPoint]: Waypoints for gap approach and gap through fly
         """
         doorway_angle = math.atan2(
             farther_point[1] - target_point[1],
@@ -1139,60 +1199,105 @@ class QRMission(Mission):
         drone_angle = self.drone.imu_sensor.get_yaw_ENU()
 
         return WayPoint(
-            x=target_point[0],
-            y=target_point[1],
-            z=self.FLIGHT_Z,
-            relative_yaw_deg=drone_angle - doorway_angle,
-            hold_time_seconds=1.0
+            x=target_point[0], y=target_point[1], z=self.FLIGHT_Z,
+            relative_yaw_deg=drone_angle - doorway_angle, hold_time_seconds=1.0
+        ), WayPoint(
+            x=farther_point[0], y=farther_point[1], z=self.FLIGHT_Z,
+            relative_yaw_deg=0, hold_time_seconds=1
         )
 
     def _create_safe_path_to_last(self, waypoints: list[WayPoint], hold_time: float = 1) -> list[WayPoint]:
-        """Create safe path by averaging waypoint pairs.
-
+        """Create safe path by using polygon perimeter.
+        
         Args:
             waypoints (list[WayPoint]): Waypoints to create path from.
             hold_time (float, optional): Hold time for waypoints. Defaults to 1.
-
+            
         Returns:
             list[WayPoint]: Safe path waypoints.
         """
         if not waypoints:
             return []
-        planner = VoronoiPlanner(
-            obstacle_points=self.scan_cartesian,
-            safety_margin=self.PLANNER_WALL_DIST,
-            sample_step=3
-        )
-        current_position = self.drone.loc_pos_sensor.get_position()
+        
+        cur_pos = self.drone.loc_pos_sensor.get_position()
         start_waypoint = WayPoint(
-            x=current_position.x,
-            y=current_position.y,
-            z=current_position.z,
+            x=cur_pos.x,
+            y=cur_pos.y,
+            z=cur_pos.z,
             relative_yaw_deg=0.0,
             hold_time_seconds=0
         )
         last_waypoint = waypoints[-1]
-        path, safe_waypoints = planner.find_path(
-            start=start_waypoint,
-            goal=last_waypoint,
-        )
-        if path and safe_waypoints and self.drone.visualizer:
-            self.drone.visualizer.add_path(path=path, waypoints=safe_waypoints,)
-        else:
-            self.logger.error("Failed to find safe path using Voronoi planner. Using default path.")
-            safe_waypoints = []
-            for i in range(0, len(waypoints) - 1, 2):
-                if i + 1 < len(waypoints):
-                    wp1 = waypoints[i]
-                    wp2 = waypoints[i + 1]
-                    mid_wp = WayPoint(
-                        x=(wp1.x + wp2.x) / 2,
-                        y=(wp1.y + wp2.y) / 2,
-                        z=(wp1.z + wp2.z) / 2,
-                        relative_yaw_deg=0.0,
-                        hold_time_seconds=hold_time
+        
+        # Use SafePolygonPlanner if polygon available
+        if self.combined_room_polygon:
+            planner = SafePolygonPlanner(
+                room_polygon=self.combined_room_polygon,
+                safety_margin=self.PLANNER_WALL_DIST
+            )
+            
+            path, safe_waypoints = planner.find_path(
+                start=start_waypoint,
+                goal=last_waypoint,
+                waypoint_spacing=self.PLANNER_WAYPOINT_SPACING
+            )
+            
+            # Check if planner succeeded
+            if path and safe_waypoints:
+                # Visualize the path if available
+                if self.drone.visualizer:
+                    local_waypoints = GlobalLocal.convert_waypoints_to_local(
+                        waypoints=safe_waypoints,
+                        origin_x=self.scan_position.x, origin_y=self.scan_position.y,
+                        origin_yaw_enu_deg=self.scan_yaw_enu
                     )
-                    safe_waypoints.append(mid_wp)
+                    local_path = waypoints_to_path(waypoints=local_waypoints)
+                    self.drone.visualizer.add_path(path=local_path, waypoints=local_waypoints)
+                
+                # Set hold time for waypoints
+                for wp in safe_waypoints:
+                    if wp != safe_waypoints[-1]:  # Not the last waypoint
+                        wp.hold_time_seconds = 0.0
+                    else:
+                        wp.hold_time_seconds = hold_time
+                
+                return safe_waypoints
+            else:
+                self.logger.warning("SafePolygonPlanner failed, using fallback path")
+        else:
+            self.logger.warning("No combined polygon available, using fallback path")
+        
+        # Fallback: Create simple path by averaging waypoint pairs
+        self.logger.info("Using fallback path creation method")
+        safe_waypoints = []
+        
+        # Add start point
+        safe_waypoints.append(start_waypoint)
+        
+        # Add intermediate points by averaging pairs
+        for i in range(0, len(waypoints) - 1, 2):
+            if i + 1 < len(waypoints):
+                wp1 = waypoints[i]
+                wp2 = waypoints[i + 1]
+                mid_wp = WayPoint(
+                    x=(wp1.x + wp2.x) / 2,
+                    y=(wp1.y + wp2.y) / 2,
+                    z=(wp1.z + wp2.z) / 2,
+                    relative_yaw_deg=0.0,
+                    hold_time_seconds=0.0
+                )
+                safe_waypoints.append(mid_wp)
+        
+        # Add the last waypoint
+        last_wp = WayPoint(
+            x=last_waypoint.x,
+            y=last_waypoint.y,
+            z=last_waypoint.z,
+            relative_yaw_deg=last_waypoint.relative_yaw_deg,
+            hold_time_seconds=hold_time
+        )
+        safe_waypoints.append(last_wp)
+        
         return safe_waypoints
 
     def interpolate_waypoints(self, waypoints: list[WayPoint], interpolation_count: int = 2) -> list[WayPoint]:
@@ -1238,3 +1343,79 @@ class QRMission(Mission):
             interpolated.append(last_wp)
 
         return interpolated
+
+    def _filter_by_poly_entry(self, waypoints: list[WayPoint]) -> list[WayPoint]:
+        """Filter waypoints that fall inside previous scan polygon.
+        
+        Uses the previous room polygon (shrunk by wall distance) to filter out
+        waypoints that would revisit already scanned areas.
+        
+        Args:
+            waypoints: New waypoints to filter
+            
+        Returns:
+            Filtered waypoints that are outside the previous scan area
+        """
+        # If no previous polygon, return all waypoints
+        if not self.prev_room_polygon or self.prev_room_polygon.is_empty:
+            return waypoints
+        
+        # Shrink the previous polygon by wall distance to get the actual scanned area
+        try:
+            # Negative buffer shrinks the polygon
+            shrunk_polygon = self.prev_room_polygon.buffer(-self.B_WALL_DISTANCE)
+            
+            if shrunk_polygon.is_empty:
+                # If shrinking makes it empty, use original
+                shrunk_polygon = self.prev_room_polygon
+        except Exception as e:
+            self.logger.warning(f"Failed to shrink polygon: {e}")
+            return waypoints
+        
+        # Filter waypoints
+        filtered = []
+        for wp in waypoints:
+            point = Point(wp.x, wp.y)
+            
+            # Check if point is inside the shrunk polygon
+            if not shrunk_polygon.contains(point):
+                # Point is outside previously scanned area - keep it
+                filtered.append(wp)
+            else:
+                self.logger.debug(f"Filtering waypoint at ({wp.x:.2f}, {wp.y:.2f}) - already scanned")
+        
+        return filtered
+
+    def _get_polygon_boundary_points(self, polygon, sample_distance: float = 0.5):
+        """Extract boundary points from polygon for path planning.
+        
+        Args:
+            polygon: Shapely polygon
+            sample_distance: Distance between sampled points on boundary
+            
+        Returns:
+            List of (x, y) tuples representing boundary points
+        """
+        if not polygon or polygon.is_empty:
+            return []
+        
+        boundary_points = []
+        
+        # Get the exterior boundary
+        exterior = polygon.exterior
+        
+        # Sample points along the boundary
+        total_length = exterior.length
+        num_points = int(total_length / sample_distance)
+        
+        for i in range(num_points):
+            # Get point at distance along the boundary
+            distance = (i / num_points) * total_length
+            point = exterior.interpolate(distance)
+            boundary_points.append((point.x, point.y))
+        
+        # Also add vertices of the polygon for corners
+        for coord in exterior.coords[:-1]:  # Skip last point (duplicate of first)
+            boundary_points.append(coord)
+        
+        return boundary_points

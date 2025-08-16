@@ -145,6 +145,44 @@ class GlobalLocal:
             )
 
         return global_wps
+    
+    @staticmethod
+    def convert_waypoints_to_local(
+        waypoints: list[WayPoint],
+        origin_x: float,
+        origin_y: float, 
+        origin_yaw_enu_deg: float
+    ) -> list[WayPoint]:
+        """Convert global waypoints to local coordinates.
+
+        Transforms a list of global WayPoint objects into local coordinates 
+        relative to a given origin. The transformation uses the specified 
+        origin coordinates and yaw angle in the ENU frame.
+
+        Args:
+            waypoints (list[WayPoint]): Global waypoints to convert.
+            origin_x (float): X coordinate of the origin.
+            origin_y (float): Y coordinate of the origin.
+            origin_yaw_enu_deg (float): Yaw of the origin in ENU degrees.
+
+        Returns:
+            list[WayPoint]: New list of WayPoint objects in local coordinates.
+        """
+        local_wps = []
+        for wp in waypoints:
+            local_x, local_y = GlobalLocal.global_to_local(
+                wp.x, wp.y, origin_x, origin_y, origin_yaw_enu_deg
+            )
+            local_wps.append(
+                WayPoint(
+                    x=local_x,
+                    y=local_y,
+                    z=wp.z,
+                    relative_yaw_deg=wp.relative_yaw_deg,
+                    hold_time_seconds=wp.hold_time_seconds
+                )
+            )
+        return local_wps
 
     @staticmethod
     def get_cartesian_points(ranges: list[float], angles: list[float]) -> np.ndarray:

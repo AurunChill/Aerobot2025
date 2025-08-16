@@ -42,7 +42,6 @@ class MissionController:
         logger: Logger instance for mission status reporting.
         current_mission (Mission): Currently executing mission object.
         status (str): Current mission execution status.
-        cur_waypoint_counter (int): Index of currently executing waypoint.
         mission_start_time (float): Timestamp when mission started.
         mission_thread (threading.Thread): Background thread for mission execution.
         waypoint_reached_time (float): Timestamp when current waypoint was reached.
@@ -69,7 +68,6 @@ class MissionController:
         
         # Mission execution state
         self.status = MissionStatus.INACTIVE
-        self.cur_waypoint_counter = 0
         self.mission_start_time: Optional[float] = None
         self.mission_thread: Optional[threading.Thread] = None
         self.waypoint_reached_time: Optional[float] = None
@@ -79,7 +77,7 @@ class MissionController:
         self.waypoint_start_yaw: Optional[float] = None
         
         # Flight tolerances for waypoint completion
-        self.position_tolerance = 0.2  # meters
+        self.position_tolerance = 0.35 # meters
         self.yaw_tolerance = 5.0      # degrees
         
         # High-frequency setpoint publishing for stable OFFBOARD mode
@@ -145,7 +143,6 @@ class MissionController:
         self.current_mission = mission
         mission.logger = self.logger
         self.status = MissionStatus.STARTING
-        self.cur_waypoint_counter = 0
 
         # Record initial yaw for relative rotation calculations
         self.initial_yaw = self.drone.imu_sensor.get_yaw_NED()
@@ -307,24 +304,30 @@ class MissionController:
             self.logger.info(f"Total mission time: {total_time:.2f}s")
     
     def _execute_current_waypoint(self) -> None:
-        """Execute current waypoint and check completion using sensor data.
-        
-        Handles waypoint navigation including position control, yaw orientation,
-        hold time management, and completion detection using real sensor feedback.
-        """
+        """Execute current waypoint and check completion using sensor data."""
         if not self._validate_mission_state():
             return
 
-        waypoints = self.current_mission.waypoints
-        if not self._validate_waypoint_list(waypoints):
-            return
+        # Проверка необходимости сброса навигации после clear_waypoints
+        if self.current_mission.navigation_reset_required:
+            self.waypoint_reached_time = None
+            self.waypoint_start_yaw = None
+            self.current_mission.navigation_reset_required = False
+            self.logger.debug("Navigation state reset after waypoints clear")
 
-        self._adjust_waypoint_counter(waypoints)
+        waypoint = self.current_mission.get_current_waypoint()
+        if not waypoint:
+            self.logger.debug("No valid waypoint to execute – waiting for mission update")
+            return
         
-        if not self._has_valid_waypoint(waypoints):
-            return
+        # If waypoint counter exceeds available waypoints, repeat last
+        if self.current_mission.waypoint_counter >= len(self.current_mission.waypoints) and len(self.current_mission.waypoints) > 0:
+            if self.waypoint_reached_time is not None:
+                self.waypoint_reached_time = None
+                self.waypoint_start_yaw = None
+                self.current_mission.waypoint_counter = len(self.current_mission.waypoints) - 1
+                self.logger.debug(f"Repeating last waypoint at index {self.current_mission.waypoint_counter}")
 
-        waypoint = waypoints[self.cur_waypoint_counter]
         self._execute_waypoint_navigation(waypoint)
         self._check_waypoint_completion(waypoint)
 
@@ -344,48 +347,6 @@ class MissionController:
             
         return True
 
-    def _validate_waypoint_list(self, waypoints: list) -> bool:
-        """Validate waypoint list availability.
-        
-        Args:
-            waypoints (list): List of waypoints to validate.
-            
-        Returns:
-            bool: True if waypoints are available for execution.
-        """
-        if not waypoints:
-            self.logger.debug("Waypoints list is empty, waiting for mission to add waypoints...")
-            return False
-        return True
-
-    def _adjust_waypoint_counter(self, waypoints: list) -> None:
-        """Adjust waypoint counter if it exceeds available waypoints.
-        
-        Args:
-            waypoints (list): Current waypoint list.
-        """
-        if self.cur_waypoint_counter >= len(waypoints) and len(waypoints) > 0:
-            self.cur_waypoint_counter = len(waypoints) - 1
-            self.waypoint_start_yaw = None
-            self.waypoint_reached_time = None
-            self.logger.info(f"Waypoints trimmed, adjusted counter to {self.cur_waypoint_counter}")
-
-    def _has_valid_waypoint(self, waypoints: list) -> bool:
-        """Check if current waypoint counter points to valid waypoint.
-        
-        Args:
-            waypoints (list): List of available waypoints.
-            
-        Returns:
-            bool: True if current waypoint is valid for execution.
-        """
-        if (not waypoints or 
-            self.cur_waypoint_counter >= len(waypoints) or
-            self.cur_waypoint_counter >= self.current_mission.get_waypoint_count()):
-            self.logger.debug("No valid waypoint to execute — waiting for mission update")
-            return False
-        return True
-
     def _execute_waypoint_navigation(self, waypoint) -> None:
         """Execute navigation to specified waypoint with yaw control.
         
@@ -395,7 +356,8 @@ class MissionController:
         # Initialize yaw tracking for relative rotations
         if self.waypoint_start_yaw is None:
             self.waypoint_start_yaw = self.drone.imu_sensor.get_yaw_NED()
-            self.logger.info(f"Starting waypoint {self.cur_waypoint_counter+1} from yaw: {self.waypoint_start_yaw:.1f}°")
+            counter = self.current_mission.waypoint_counter
+            self.logger.info(f"Starting waypoint {counter+1} from yaw: {self.waypoint_start_yaw:.1f}°")
 
         # Calculate target yaw in different coordinate systems
         target_yaw_ned = (self.waypoint_start_yaw + waypoint.relative_yaw_deg) % 360
@@ -430,13 +392,14 @@ class MissionController:
             waypoint: Waypoint that was just reached.
         """
         self.waypoint_reached_time = time.time()
+        counter = self.current_mission.waypoint_counter
         self.logger.info(
-            f"✓ Waypoint {self.cur_waypoint_counter+1} REACHED! "
+            f"✓ Waypoint {counter+1} REACHED! "
             f"Target: ({waypoint.x:.2f}, {waypoint.y:.2f}, {waypoint.z:.2f}) "
             f"yaw={waypoint.relative_yaw_deg:.1f}° "
             f"Holding for {waypoint.hold_time_seconds}s..."
         )
-        self.current_mission.on_waypoint_reached(self.cur_waypoint_counter)
+        self.current_mission.on_waypoint_reached(counter)
 
     def _is_hold_time_complete(self, waypoint) -> bool:
         """Check if waypoint hold time requirement is satisfied.
@@ -458,12 +421,12 @@ class MissionController:
 
     def _advance_to_next_waypoint(self) -> None:
         """Advance waypoint counter and reset tracking variables."""
-        self.cur_waypoint_counter += 1
+        self.current_mission.advance_waypoint_counter()
         self.waypoint_reached_time = None
         self.waypoint_start_yaw = None
         
-        if self.cur_waypoint_counter < len(self.current_mission.waypoints):
-            self.logger.info(f"Moving to waypoint {self.cur_waypoint_counter + 1}")
+        if self.current_mission.waypoint_counter < len(self.current_mission.waypoints):
+            self.logger.info(f"Moving to waypoint {self.current_mission.waypoint_counter + 1}")
     
     def _is_waypoint_reached(self, target_x: float, target_y: float, 
                             target_z: float, target_yaw_relative: float) -> bool:

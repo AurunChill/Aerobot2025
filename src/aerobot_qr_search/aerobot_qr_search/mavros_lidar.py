@@ -207,41 +207,52 @@ class Lidar(MavrosSensor):
         return shifted_ranges, shifted_angles
 
     def find_gaps(self, ranges: list = None, angles: list = None,
-                  deep_threshold: float = 2.0, min_gap_width: float = 0.5, max_gap_width: float = 2.5) -> list:
-        """Find doorway-like gaps in the lidar scan.
-
-        The function searches for a sudden increase in range (greater than
-        `deep_threshold`) and then locates the opposite boundary; detected
-        gaps are filtered by physical width.
-
-        Args:
-            ranges (list|None): List of ranges; if None the current scan is used.
-            angles (list|None): List of angles; if None angles are computed from scan.
-            deep_threshold (float): Threshold to consider a deep jump (meters).
-            min_gap_width (float): Minimum physical width of gap (meters).
-            max_gap_width (float): Maximum physical width of gap (meters).
-
-        Returns:
-            list: List of Gap objects detected in the scan.
+                deep_threshold: float = 2.0, min_gap_width: float = 0.5, 
+                max_gap_width: float = 2.5) -> list:
+        """Detect doorway-like gaps in LiDAR scan data.
+            Identifies gaps (doorways, passages) by finding sudden jumps in range 
+            measurements. A gap is detected when the distance increases by more than 
+            deep_threshold between consecutive scan points, indicating an opening.
+            
+            Args:
+                ranges (list, optional): List of range measurements in meters.
+                angles (list, optional): List of angles in radians corresponding to each range measurement.
+                deep_threshold (float, optional): Minimum distance jump in meters
+                min_gap_width (float, optional): Minimum physical width of gap
+                max_gap_width (float, optional): Maximum physical width of gap
+            Returns:
+                list[Gap]: List of detected Gap objects, each containing:
+                    - x1, y1: Cartesian coordinates of gap start point
+                    - x2, y2: Cartesian coordinates of gap end point  
+                    - start_idx, end_idx: Indices in scan data
+                    - width: Physical width of the gap
+                    - center: Center point of the gap
         """
         if ranges is None:
             ranges = self.get_ranges()
         if angles is None:
             angles = self.get_angles()
+        
         gaps = []
         i = 0
+        
         while i < len(ranges) - 1:
             if ranges[i + 1] - ranges[i] > deep_threshold:
                 gap_start_idx = i
                 j = i + 1
+                
                 while j < len(ranges) and ranges[j] > ranges[gap_start_idx] + deep_threshold:
                     j += 1
+                    
                 if j < len(ranges):
                     x1 = ranges[gap_start_idx] * math.cos(angles[gap_start_idx])
                     y1 = ranges[gap_start_idx] * math.sin(angles[gap_start_idx])
                     x2 = ranges[j] * math.cos(angles[j])
                     y2 = ranges[j] * math.sin(angles[j])
-                    gap = Gap(x1=x1, y1=y1, x2=x2, y2=y2, start_idx=gap_start_idx, end_idx=j)
+                    
+                    gap = Gap(x1=x1, y1=y1, x2=x2, y2=y2, 
+                            start_idx=gap_start_idx, end_idx=j)
+                    
                     if min_gap_width <= gap.width <= max_gap_width:
                         gaps.append(gap)
                     i = j
@@ -249,6 +260,7 @@ class Lidar(MavrosSensor):
                     i += 1
             else:
                 i += 1
+        
         return gaps
 
     def filter_by_degree(self, degree: int) -> list:
@@ -508,7 +520,13 @@ class Lidar(MavrosSensor):
             return ranges, angles, gaps, room_polygon, path, waypoints
 
         ranges, angles = self.get_shifted_to_min_data(ranges=ranges, angles=angles)
-        gaps = self.find_gaps(ranges, angles)
+        gaps = self.find_gaps(
+            ranges, angles, 
+            deep_threshold=0.8,    
+            min_gap_width=0.3,   
+            max_gap_width=3.0        
+        )
+
         room_polygon = self.create_room_polygon(gaps, ranges, angles)
         self.room_polygon = room_polygon
 

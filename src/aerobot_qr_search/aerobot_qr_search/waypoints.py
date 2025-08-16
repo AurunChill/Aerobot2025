@@ -141,3 +141,14 @@ def path_to_waypoints(
         waypoints.append(WayPoint(x, y, scan_height, 0.0, hold_time_seconds))
     
     return waypoints
+
+def waypoints_to_path(waypoints: list["WayPoint"]) -> list[tuple[float, float]]:
+    """Convert a list of waypoints to a path represented as a list of (x, y) coordinates.
+
+    Args:
+        waypoints (list[WayPoint]): List of waypoints to convert.
+
+    Returns:
+        list[tuple[float, float]]: List of (x, y) coordinates representing the path.
+    """
+    return [(wp.x, wp.y) for wp in waypoints]
