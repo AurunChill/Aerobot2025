@@ -206,62 +206,186 @@ class Lidar(MavrosSensor):
         shifted_angles = angles[min_idx:] + angles[:min_idx]
         return shifted_ranges, shifted_angles
 
-    def find_gaps(self, ranges: list = None, angles: list = None,
-                deep_threshold: float = 2.0, min_gap_width: float = 0.5, 
-                max_gap_width: float = 2.5) -> list:
-        """Detect doorway-like gaps in LiDAR scan data.
-            Identifies gaps (doorways, passages) by finding sudden jumps in range 
-            measurements. A gap is detected when the distance increases by more than 
-            deep_threshold between consecutive scan points, indicating an opening.
-            
-            Args:
-                ranges (list, optional): List of range measurements in meters.
-                angles (list, optional): List of angles in radians corresponding to each range measurement.
-                deep_threshold (float, optional): Minimum distance jump in meters
-                min_gap_width (float, optional): Minimum physical width of gap
-                max_gap_width (float, optional): Maximum physical width of gap
-            Returns:
-                list[Gap]: List of detected Gap objects, each containing:
-                    - x1, y1: Cartesian coordinates of gap start point
-                    - x2, y2: Cartesian coordinates of gap end point  
-                    - start_idx, end_idx: Indices in scan data
-                    - width: Physical width of the gap
-                    - center: Center point of the gap
+    def filtrate_find_gaps(self, ranges: list = None, angles: list = None,
+                        start_thresh: float = 0.8,
+                        min_gap_width: float = 0.3, max_gap_width: float = 3.0) -> tuple:
         """
+        Detect candidate gaps using a Manhattan-distance heuristic.
+
+        Args:
+            ranges (list, optional): List of range measurements (meters)
+            angles (list, optional): List of angles in radians corresponding to each range measurement
+            start_thresh (float, optional): Manhattan-distance threshold used to detect discontinuities (acts as gap_diff)
+            min_gap_width (float, optional): Minimum allowed gap width (meters).
+            max_gap_width (float, optional): Maximum allowed gap width (meters).
+
+        Returns:
+            tuple: (filtered_ranges, filtered_angles, gaps)
+                filtered_ranges (list): The input ranges with points inside detected gaps removed.
+                filtered_angles (list): Corresponding angles for filtered_ranges.
+                gaps (list[Gap]): List of candidate Gap objects detected.
+        """
+        # Fallback to sensor data if not provided
         if ranges is None:
             ranges = self.get_ranges()
         if angles is None:
             angles = self.get_angles()
-        
+
+        # Interpret start_thresh as the Manhattan jump threshold (gap_diff)
+        gap_diff = start_thresh
+
+        # Convert to Cartesian coordinates for distance calculations
+        x_coords = [r * math.cos(a) for r, a in zip(ranges, angles)]
+        y_coords = [r * math.sin(a) for r, a in zip(ranges, angles)]
+
+        # Prepare outputs
+        filtered_ranges = []
+        filtered_angles = []
         gaps = []
+
+        # Queue for candidate gap starts and their indices
+        gap_queue = []
+        gap_indices_queue = []
+
+        # Set of scan indices that belong to the interior of accepted gaps
+        skip_points = set()
+
         i = 0
-        
-        while i < len(ranges) - 1:
-            if ranges[i + 1] - ranges[i] > deep_threshold:
-                gap_start_idx = i
-                j = i + 1
-                
-                while j < len(ranges) and ranges[j] > ranges[gap_start_idx] + deep_threshold:
-                    j += 1
-                    
-                if j < len(ranges):
-                    x1 = ranges[gap_start_idx] * math.cos(angles[gap_start_idx])
-                    y1 = ranges[gap_start_idx] * math.sin(angles[gap_start_idx])
-                    x2 = ranges[j] * math.cos(angles[j])
-                    y2 = ranges[j] * math.sin(angles[j])
-                    
-                    gap = Gap(x1=x1, y1=y1, x2=x2, y2=y2, 
-                            start_idx=gap_start_idx, end_idx=j)
-                    
-                    if min_gap_width <= gap.width <= max_gap_width:
-                        gaps.append(gap)
-                    i = j
-                else:
-                    i += 1
+        n = len(x_coords)
+        # Main scan loop: examine consecutive point jumps
+        while i < n - 1:
+            # Manhattan distance between adjacent Cartesian samples
+            manhattan_dist = abs(x_coords[i] - x_coords[i + 1]) + abs(y_coords[i] - y_coords[i + 1])
+
+            # Potential gap start: large jump AND range increases
+            if manhattan_dist > gap_diff and ranges[i] < ranges[i + 1]:
+                gap_queue.append((x_coords[i], y_coords[i]))
+                gap_indices_queue.append(i)
+
+            # Potential gap end: large jump AND range decreases
+            elif manhattan_dist > gap_diff and ranges[i] > ranges[i + 1]:
+                for j, gap_start in enumerate(gap_queue):
+                    gap_start_idx = gap_indices_queue[j]
+                    gap_end_idx = i + 1
+
+                    # Euclidean width between candidate boundary points
+                    gx = x_coords[gap_end_idx]
+                    gy = y_coords[gap_end_idx]
+                    gap_width = math.hypot(gap_start[0] - gx, gap_start[1] - gy)
+
+                    # Accept only gaps within specified width bounds
+                    if not (min_gap_width <= gap_width <= max_gap_width):
+                        continue
+
+                    # Create Gap object using boundary coordinates and indices
+                    gap = Gap(x1=gap_start[0], y1=gap_start[1],
+                            x2=gx, y2=gy,
+                            start_idx=gap_start_idx, end_idx=gap_end_idx)
+                    gaps.append(gap)
+
+                    # Mark interior scan indices for removal from filtered output
+                    for k in range(gap_start_idx + 1, gap_end_idx):
+                        skip_points.add(k)
+
+                    # Remove used starts up to and including this matched start
+                    while len(gap_queue) > j:
+                        gap_queue.pop()
+                        gap_indices_queue.pop()
+                    break
+
+            i += 1
+
+        # Build filtered output: exclude indices inside gaps
+        for idx in range(len(ranges)):
+            if idx not in skip_points:
+                filtered_ranges.append(ranges[idx])
+                filtered_angles.append(angles[idx])
+
+        return filtered_ranges, filtered_angles, gaps
+
+
+    def filtrate_gaps(self, filtered_ranges: list, filtered_angles: list, gaps: list) -> list:
+        """
+        Post-filter candidate gaps by checking for nearby wall points at gap ends.
+
+        Args:
+            filtered_ranges (list): Range measurements after gap interiors have been removed 
+            filtered_angles (list): Angles corresponding to filtered_ranges.
+            gaps (list[Gap]): Candidate Gap objects to validate.
+
+        Returns:
+            list[Gap]: Subset of `gaps` that passed the endpoint proximity check.
+
+        Note:
+            This method requires already filtered scan data.
+        """
+        radius = 0.1  # fixed endpoint neighborhood radius (meters)
+
+        # If there are no candidate gaps, return immediately
+        if not gaps:
+            try:
+                self.logger.info("[filtrate_gaps] No candidate gaps -> returning empty list.")
+            except Exception:
+                print("[filtrate_gaps] No candidate gaps -> returning empty list.")
+            return []
+
+        # Convert filtered scan to numpy arrays and compute Cartesian coordinates
+        fr = np.asarray(filtered_ranges, dtype=float)
+        fa = np.asarray(filtered_angles, dtype=float)
+
+        valid_mask = np.isfinite(fr) & (fr > 0)
+        if not np.any(valid_mask):
+            try:
+                self.logger.info("[filtrate_gaps] No valid filtered points (inf/nan/<=0).")
+            except Exception:
+                print("[filtrate_gaps] No valid filtered points (inf/nan/<=0).")
+            return []
+
+        x_all = fr[valid_mask] * np.cos(fa[valid_mask])
+        y_all = fr[valid_mask] * np.sin(fa[valid_mask])
+
+        # Indices of valid points in the original filtered arrays (useful for logging)
+        valid_indices = np.nonzero(valid_mask)[0]
+
+        kept = []
+        try:
+            logf = self.logger.info
+        except Exception:
+            logf = print
+
+        logf(f"[filtrate_gaps] Checking {len(gaps)} candidate gaps for nearby wall points (radius={radius} m).")
+        for gi, g in enumerate(gaps):
+            # Endpoint coordinates
+            x1, y1 = g.x1, g.y1
+            x2, y2 = g.x2, g.y2
+
+            # Distances from all filtered points to each endpoint
+            d1 = np.hypot(x_all - x1, y_all - y1)
+            d2 = np.hypot(x_all - x2, y_all - y2)
+
+            # Determine whether each endpoint has at least one nearby point
+            has_near_p1 = np.any(d1 <= radius)
+            has_near_p2 = np.any(d2 <= radius)
+
+            # Indices of points that hit each endpoint neighborhood (for logging)
+            idxs_p1 = valid_indices[d1 <= radius].tolist()
+            idxs_p2 = valid_indices[d2 <= radius].tolist()
+
+            if has_near_p1 and has_near_p2:
+                kept.append(g)
+                logf(f"  GAP #{gi+1} ACCEPTED: indices[{g.start_idx}:{g.end_idx}], width={g.width:.3f} m, "
+                    f"p1_hits={len(idxs_p1)}, p2_hits={len(idxs_p2)}")
             else:
-                i += 1
-        
-        return gaps
+                reason_parts = []
+                if not has_near_p1:
+                    reason_parts.append("no pts near p1")
+                if not has_near_p2:
+                    reason_parts.append("no pts near p2")
+                reason = ", ".join(reason_parts)
+                logf(f"  GAP #{gi+1} REJECTED: indices[{g.start_idx}:{g.end_idx}], width={g.width:.3f} m -> {reason}")
+
+        logf(f"[filtrate_gaps] Result: accepted {len(kept)} out of {len(gaps)} candidate gaps.")
+        return kept
 
     def filter_by_degree(self, degree: int) -> list:
         """Return scan samples sampled per `degree` integer bins.
@@ -282,40 +406,45 @@ class Lidar(MavrosSensor):
                 cur_int_deg = int(angle)
         return result
 
-    def create_room_polygon(self, gaps: list, ranges: list = None, angles: list = None) -> Polygon:
-        """Build a polygon for the room, inserting virtual walls over gaps.
-
+    def create_room_polygon(self, ranges: list = None, angles: list = None) -> Polygon:
+        """Build a polygon for the room from filtered LiDAR points.
+        
         Args:
-            gaps (list): Detected Gap objects.
-            ranges (list|None): Ranges to use (defaults to current scan).
-            angles (list|None): Angles to use (defaults to current scan).
-
+            ranges (list|None): Filtered range measurements (gap regions already removed).
+            angles (list|None): Filtered angles corresponding to ranges.
+        
         Returns:
-            shapely.geometry.Polygon: Polygon representing the closed room boundary.
+            shapely.geometry.Polygon: Polygon representing the closed room boundary
+                with virtual walls across gaps.
+        
+        Note:
+            This method expects pre-filtered data from filtrate_find_gaps().
+            Gap regions should already be removed, leaving only boundary points.
         """
         if ranges is None:
             ranges = self.get_ranges()
         if angles is None:
             angles = self.get_angles()
-        xs = [d * math.cos(a) for d, a in zip(ranges, angles)]
-        ys = [d * math.sin(a) for d, a in zip(ranges, angles)]
-        room_points = []
-        skip_until = -1
-        for i in range(len(xs)):
-            if i <= skip_until:
-                continue
-            gap_found = False
-            for gap in gaps:
-                if i == gap.start_idx:
-                    room_points.append((xs[i], ys[i]))
-                    room_points.append((xs[gap.end_idx], ys[gap.end_idx]))
-                    skip_until = gap.end_idx
-                    gap_found = True
-                    break
-            if not gap_found:
-                room_points.append((xs[i], ys[i]))
+        
+        # Convert to Cartesian coordinates
+        xs = [r * math.cos(a) for r, a in zip(ranges, angles)]
+        ys = [r * math.sin(a) for r, a in zip(ranges, angles)]
+        
+        # Create polygon from all points (already filtered)
+        room_points = list(zip(xs, ys))
+        
+        # Build polygon
+        if len(room_points) < 3:
+            # Not enough points for a valid polygon
+            return Polygon()
+        
         poly = Polygon(room_points)
-        return poly.buffer(0) if not poly.is_valid else poly
+        
+        # Fix invalid polygons if necessary
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        
+        return poly
 
     def boustrophedon_path(self, poly: Polygon, step: float, angle: float = 0.0,
                            safety_margin: float = 1.0, corner_radius: float = 0.3) -> LineString:
@@ -481,21 +610,13 @@ class Lidar(MavrosSensor):
         return LineString(path_points) if len(path_points) > 1 else LineString()
 
     def get_room_data(self, waypoint_spacing: float = 0.5, scan_height: float = 1.5,
-                      distance_from_wall: float = 1, hold_time_seconds: float = 1,
-                      b_step: float = 0.8, b_angle: float = 0.0
+                    distance_from_wall: float = 1, hold_time_seconds: float = 1,
+                    b_step: float = 0.8, b_angle: float = 0.0
         ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString, list[WayPoint]]:
         """Process the current scan and produce room geometry, path, and waypoints.
 
-        Args:
-            waypoint_spacing (float): Spacing between produced waypoints (m).
-            scan_height (float): Height for scanning waypoints (m).
-            distance_from_wall (float): Safety margin from walls (m).
-            hold_time_seconds (float): Hold time at each waypoint (s).
-            b_step (float): Boustrophedon sweep step (m).
-            b_angle (float): Boustrophedon rotation angle (deg).
-
-        Returns:
-            tuple: (ranges, angles, gaps, room_polygon, path, waypoints)
+        Изменено: вызывает filtrate_find_gaps (manhattan-подход) и затем filtrate_gaps
+        для отсева candidate gaps, которые не имеют стен около обоих концов.
         """
         ranges = np.asarray(self.get_ranges())
         angles = np.asarray(self.get_angles())
@@ -519,17 +640,26 @@ class Lidar(MavrosSensor):
             waypoints = []
             return ranges, angles, gaps, room_polygon, path, waypoints
 
+        # shift scan
         ranges, angles = self.get_shifted_to_min_data(ranges=ranges, angles=angles)
-        gaps = self.find_gaps(
-            ranges, angles, 
-            deep_threshold=0.8,    
-            min_gap_width=0.3,   
-            max_gap_width=3.0        
+
+        # detect gaps (manhattan style via our filtrate_find_gaps)
+        # note: we map original start_thresh param to gap_diff implicitly
+        filtered_ranges, filtered_angles, gaps = self.filtrate_find_gaps(
+            ranges, angles,
+            start_thresh=0.8,    # used as gap_diff in Manhattan detector
+            min_gap_width=0.3,
+            max_gap_width=2.65
         )
 
-        room_polygon = self.create_room_polygon(gaps, ranges, angles)
+        # post-filter gaps: требуют наличия точек около обоих концов (радиус 0.1m)
+        kept_gaps = self.filtrate_gaps(filtered_ranges, filtered_angles, gaps)
+
+        # Build polygon from filtered ranges/angles (gap regions are already removed from filtered_ranges)
+        room_polygon = self.create_room_polygon(filtered_ranges, filtered_angles)
         self.room_polygon = room_polygon
 
+        # build path and waypoints as before
         path = self.boustrophedon_path(
             room_polygon, b_step, b_angle,
             safety_margin=distance_from_wall,
@@ -543,10 +673,12 @@ class Lidar(MavrosSensor):
             hold_time_seconds=hold_time_seconds
         )
 
+        # update visualizer (pass the kept gaps)
         if self.visualizer:
-            self.visualizer.update_lidar(ranges, angles, gaps, room_polygon, path, waypoints)
+            self.visualizer.update_lidar(filtered_ranges, filtered_angles, kept_gaps, room_polygon, path, waypoints)
 
-        return ranges, angles, gaps, room_polygon, path, waypoints
+        # Return the shifted raw ranges/angles, the kept_gaps, and geometry
+        return ranges, angles, kept_gaps, room_polygon, path, waypoints
 
     def print_full_info(self) -> None:
         """Log a readable dump of the latest LiDAR metadata and stats."""

@@ -77,8 +77,8 @@ class MissionController:
         self.waypoint_start_yaw: Optional[float] = None
         
         # Flight tolerances for waypoint completion
-        self.position_tolerance = 0.35 # meters
-        self.yaw_tolerance = 5.0      # degrees
+        self.position_tolerance = 0.5 # meters
+        self.yaw_tolerance = 10.0      # degrees
         
         # High-frequency setpoint publishing for stable OFFBOARD mode
         self.setpoint_timer = self.node.create_timer(0.05, self._setpoint_callback)

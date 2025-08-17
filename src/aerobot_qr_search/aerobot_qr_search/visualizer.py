@@ -494,6 +494,11 @@ class Visualizer:
                 self.path_queue.get_nowait()
             except Exception:
                 break
+        if self.running and self._proc_queue:
+            try:
+                self._proc_queue.put_nowait({'cmd': 'clear_paths'})
+            except queue.Full:
+                pass
 
     # -------------------------
     # Forwarder Thread
@@ -764,6 +769,9 @@ def _process_gui_commands(cmd_queue: mp.Queue, gui_state: dict[str, Any]) -> boo
                 if len(gui_state['paths']) > MAX_PATHS_STORED:
                     gui_state['paths'].pop(0)
                 updated = True
+            elif command == 'clear_paths':
+                gui_state['paths'] = []
+                updated = True
     except Exception:
         # Ignore queue polling errors for robustness
         pass
@@ -918,11 +926,26 @@ def _draw_gaps(lidar_ax: plt.Axes, gaps: list) -> None:
     try:
         for i, gap in enumerate(gaps):
             cx, cy = gap.center
-            lidar_ax.scatter(cx, cy, c='orange', s=100, marker='s',
-                           edgecolors='red', linewidths=2, 
-                           label='Gap' if i == 0 else '')
-    except Exception:
-        pass
+            # центр гэпа
+            lidar_ax.scatter(
+                cx, cy, c='orange', s=20, marker='s',
+                edgecolors='red', linewidths=1.5,
+                label='Gap' if i == 0 else ''
+            )
+
+            # пробуем построить approach points
+            try:
+                p1, p2 = gap.find_approach_points(dist_from_center=2)
+                lidar_ax.scatter(
+                    [p1[0], p2[0]], [p1[1], p2[1]],
+                    c='purple', s=20, marker='o',
+                    edgecolors='black', linewidths=1.5,
+                    label='Approach' if i == 0 else ''
+                )
+            except Exception as e:
+                print(f"[WARN] Не удалось построить approach points для гэпа {i}: {e}")
+    except Exception as e:
+        print(f"[ERROR] Ошибка в _draw_gaps: {e}")
 
 
 def _draw_scan_path(lidar_ax: plt.Axes, scan_path) -> None:

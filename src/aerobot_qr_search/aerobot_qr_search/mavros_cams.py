@@ -423,7 +423,7 @@ class CameraQRDown(CameraQR):
         detections = self.detect_qr_enhanced(cv_image)
         result = []
         for data, _, offset in detections:
-            result.append((data, offset))
+            result.append((data, offset * 1.05))
         return result
 
     def is_qr_centered(self, threshold_percent=10.0, target_data=None):

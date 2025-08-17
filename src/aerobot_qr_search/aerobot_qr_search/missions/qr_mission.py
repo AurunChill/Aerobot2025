@@ -91,7 +91,7 @@ class QRMission(Mission):
     B_WALL_DISTANCE = 1  # Distance from walls during qr floor search
     B_STEP = 1.15  # Step size for roomscan
     B_WAYPOINT_DISTANCE = 0.75  # Distance between roomscan waypoints
-    PLANNER_WALL_DIST = 2 # Safety margin for path planner
+    PLANNER_WALL_DIST = 1.5 # Safety margin for path planner
     GAP_INTERSECT_RADIUS = 1.75 # Safety margin for gap detection
     NEW_POINT_RAD_CHECK = 1.5 # Value of old waypoint radius is in new waypoint
     PLANNER_WAYPOINT_SPACING = 2.5 # Spacing between waypoints in path planner
@@ -210,7 +210,8 @@ class QRMission(Mission):
         cur_waypoint = self.get_current_waypoint()
         self.logger.error(f'Status: {self.status}')
         self.logger.error(f'I am at ({cur_pos.x : .2f}, {cur_pos.y : .2f}, {cur_pos.z : .2f})')
-        self.logger.error(f'I am flyint at {cur_waypoint.x : .2f}, {cur_waypoint.y : .2f}, {cur_waypoint.z : .2f}')
+        if cur_waypoint:
+            self.logger.error(f'I am flyint at {cur_waypoint.x : .2f}, {cur_waypoint.y : .2f}, {cur_waypoint.z : .2f}')
 
     def on_mission_complete(self):
         """Called when mission completes."""
@@ -411,8 +412,6 @@ class QRMission(Mission):
         """
         distances, angles, scaned_gaps, room_polygon, path, waypoints = room_data
         self.drone.visualizer.update_lidar(distances, angles, scaned_gaps, room_polygon, path, waypoints)
-        self.logger.error(f"RANGES: {distances}")
-        self.logger.error(f"ANGLES: {angles}")
 
         # Update room polygon
         if room_polygon and not room_polygon.is_empty:
@@ -1094,7 +1093,7 @@ class QRMission(Mission):
             relative_yaw_deg=0.0, hold_time_seconds=1.0
         )
 
-        _, center_gap_waypoints = planner.find_path(
+        _, gap_waypoints = planner.find_path(
             start=start_waypoint,
             goal=WayPoint(
                 x=gap.center[0], y=gap.center[1], z=self.FLIGHT_Z, 
@@ -1105,7 +1104,7 @@ class QRMission(Mission):
         point1, point2 = gap.find_approach_points(self.gap_approach_distance)
         target_point, farther_point = self._choose_approach_points(
             point1, point2, 
-            gap_center_waypoints=center_gap_waypoints
+            gap_center_waypoints=gap_waypoints
         )
         approach_waypoint, farther_waypoint = self._create_target_farther_waypoints(target_point, farther_point)
         self.current_gap_approach_points = [approach_waypoint, farther_waypoint]
