@@ -13,9 +13,9 @@ import rclpy
 from   rclpy.node import Node
 
 from   aerobot_qr_search.drone import Drone
-from   aerobot_qr_search.mission_controller import MissionController
 from   aerobot_qr_search.missions.debug_mission import DebugMission
 from   aerobot_qr_search.missions.qr_mission import QRMission
+from   aerobot_qr_search.missions.qr_miss import QrMiss
 from   aerobot_qr_search.visualizer import Visualizer
 
 
@@ -47,11 +47,10 @@ class AerobotQrSearch(Node):
             node=self,
             visualizer=self.visualizer
         )
-        mission = QRMission(drone=drone)
+        mission = QrMiss(drone=drone)
         if is_debugging:
             mission = DebugMission(drone=drone)
-        controller = MissionController(drone=drone)
-        Timer(2.0, controller.start_mission, [mission]).start()
+        Timer(2.0, mission.start).start()
 
 
 def main(args=None):

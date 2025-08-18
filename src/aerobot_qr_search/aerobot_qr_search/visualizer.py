@@ -383,7 +383,7 @@ class Visualizer:
     # -------------------------
     
     def update_lidar(self, ranges: list[float], angles: list[float], gaps: list = None,
-                     room_polygon=None, scan_path=None, waypoints: list = None) -> None:
+                     room_polygon=None, scan_path=None) -> None:
         """Update lidar map visualization with scan data and navigation info.
         
         Args:
@@ -397,12 +397,12 @@ class Visualizer:
         if not ranges or not angles:
             return
 
-        lidar_data = self._create_lidar_data_dict(ranges, angles, gaps, room_polygon, scan_path, waypoints)
+        lidar_data = self._create_lidar_data_dict(ranges, angles, gaps, room_polygon, scan_path)
         self.lidar_data = lidar_data
         self._queue_lidar_update(lidar_data)
 
     def _create_lidar_data_dict(self, ranges: list[float], angles: list[float], gaps: list,
-                               room_polygon, scan_path, waypoints: list) -> dict[str, Any]:
+                               room_polygon, scan_path) -> dict[str, Any]:
         """Create standardized lidar data dictionary.
         
         Args:
@@ -411,7 +411,6 @@ class Visualizer:
             gaps (list): Detected gaps.
             room_polygon: Room boundary polygon.
             scan_path: Scanning path.
-            waypoints (list): Navigation waypoints.
             
         Returns:
             dict: Standardized lidar data structure.
@@ -422,7 +421,6 @@ class Visualizer:
             'gaps': gaps or [],
             'room_polygon': room_polygon,
             'scan_path': scan_path,
-            'waypoints': waypoints or []
         }
 
     def _queue_lidar_update(self, lidar_data: dict[str, Any]) -> None:
@@ -444,7 +442,7 @@ class Visualizer:
     # Path Management
     # -------------------------
     
-    def add_path(self, path: list, waypoints: list = None,
+    def add_path(self, path: list,
                  title: str = "Path", color: str = 'green') -> None:
         """Add a path to be visualized on lidar map.
         
@@ -457,7 +455,7 @@ class Visualizer:
         if not path:
             return
 
-        path_data = (path, waypoints or [], title, color)
+        path_data = (path, title, color)
         self._store_path_data(path_data)
         self._queue_path_update(path_data)
 
@@ -894,7 +892,6 @@ def _draw_lidar_features(lidar_ax: plt.Axes, lidar_data: dict[str, Any]) -> None
     _draw_room_polygon(lidar_ax, lidar_data.get('room_polygon'))
     _draw_gaps(lidar_ax, lidar_data.get('gaps', []))
     _draw_scan_path(lidar_ax, lidar_data.get('scan_path'))
-    _draw_lidar_waypoints(lidar_ax, lidar_data.get('waypoints', []))
 
 
 def _draw_room_polygon(lidar_ax: plt.Axes, room_polygon) -> None:
@@ -966,24 +963,6 @@ def _draw_scan_path(lidar_ax: plt.Axes, scan_path) -> None:
         pass
 
 
-def _draw_lidar_waypoints(lidar_ax: plt.Axes, waypoints: list) -> None:
-    """Draw waypoints associated with lidar data.
-    
-    Args:
-        lidar_ax (plt.Axes): Lidar axis to draw on.
-        waypoints (list): list of waypoint objects with x, y properties.
-    """
-    if not waypoints:
-        return
-        
-    try:
-        wx = [wp.x for wp in waypoints]
-        wy = [wp.y for wp in waypoints]
-        lidar_ax.scatter(wx, wy, c='cyan', s=30, marker='o', alpha=0.7)
-    except Exception:
-        pass
-
-
 def _draw_paths(lidar_ax: plt.Axes, paths: list) -> None:
     """Draw all stored paths on the lidar map.
     
@@ -992,13 +971,13 @@ def _draw_paths(lidar_ax: plt.Axes, paths: list) -> None:
         paths (list): list of path tuples (path, waypoints, title, color).
     """
     try:
-        for (path, wps, title, color) in paths:
-            _draw_single_path(lidar_ax, path, wps, title, color)
+        for (path, title, color) in paths:
+            _draw_single_path(lidar_ax, path, title, color)
     except Exception:
         pass
 
 
-def _draw_single_path(lidar_ax: plt.Axes, path: list, waypoints: list, 
+def _draw_single_path(lidar_ax: plt.Axes, path: list, 
                      title: str, color: str) -> None:
     """Draw a single path with its waypoints.
     
@@ -1016,8 +995,6 @@ def _draw_single_path(lidar_ax: plt.Axes, path: list, waypoints: list,
                          label=title, alpha=0.8)
             _draw_path_markers(lidar_ax, parr, color)
     
-    if waypoints:
-        _draw_path_waypoints(lidar_ax, waypoints, color)
 
 
 def _draw_path_markers(lidar_ax: plt.Axes, path_array: np.ndarray, color: str) -> None:
@@ -1034,30 +1011,6 @@ def _draw_path_markers(lidar_ax: plt.Axes, path_array: np.ndarray, color: str) -
     # End marker
     lidar_ax.scatter(path_array[-1, 0], path_array[-1, 1], c=color, s=100, 
                     marker='*', edgecolors='black', linewidths=2)
-
-
-def _draw_path_waypoints(lidar_ax: plt.Axes, waypoints: list, color: str) -> None:
-    """Draw waypoints for a path with fallback for different waypoint formats.
-    
-    Args:
-        lidar_ax (plt.Axes): Lidar axis to draw on.
-        waypoints (list): Waypoint objects or dictionaries.
-        color (str): Waypoint color.
-    """
-    try:
-        # Try waypoint objects first
-        wpx = [wp.x for wp in waypoints]
-        wpy = [wp.y for wp in waypoints]
-        lidar_ax.scatter(wpx, wpy, c=color, s=40, marker='.', alpha=0.6)
-    except Exception:
-        try:
-            # Fallback to dictionary format
-            wpx = [w['x'] for w in waypoints]
-            wpy = [w['y'] for w in waypoints]
-            lidar_ax.scatter(wpx, wpy, c=color, s=40, marker='.', alpha=0.6)
-        except Exception:
-            pass
-
 
 def _draw_drone_position(lidar_ax: plt.Axes) -> None:
     """Draw the drone position at origin.

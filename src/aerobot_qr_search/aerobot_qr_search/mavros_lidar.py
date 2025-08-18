@@ -609,10 +609,10 @@ class Lidar(MavrosSensor):
 
         return LineString(path_points) if len(path_points) > 1 else LineString()
 
-    def get_room_data(self, waypoint_spacing: float = 0.5, scan_height: float = 1.5,
-                    distance_from_wall: float = 1, hold_time_seconds: float = 1,
-                    b_step: float = 0.8, b_angle: float = 0.0
-        ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString, list[WayPoint]]:
+    def get_room_data(self, 
+        distance_from_wall: float = 1,
+        b_step: float = 0.8, b_angle: float = 0.0
+        ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString]:
         """Process the current scan and produce room geometry, path, and waypoints.
 
         Изменено: вызывает filtrate_find_gaps (manhattan-подход) и затем filtrate_gaps
@@ -666,19 +666,12 @@ class Lidar(MavrosSensor):
             corner_radius=0.3
         )
 
-        waypoints = path_to_waypoints(
-            path=path,
-            waypoint_spacing=waypoint_spacing,
-            scan_height=scan_height,
-            hold_time_seconds=hold_time_seconds
-        )
-
         # update visualizer (pass the kept gaps)
         if self.visualizer:
-            self.visualizer.update_lidar(filtered_ranges, filtered_angles, kept_gaps, room_polygon, path, waypoints)
+            self.visualizer.update_lidar(filtered_ranges, filtered_angles, kept_gaps, room_polygon, path)
 
         # Return the shifted raw ranges/angles, the kept_gaps, and geometry
-        return ranges, angles, kept_gaps, room_polygon, path, waypoints
+        return ranges, angles, kept_gaps, room_polygon, path
 
     def print_full_info(self) -> None:
         """Log a readable dump of the latest LiDAR metadata and stats."""

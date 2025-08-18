@@ -1,205 +1,86 @@
 #!/usr/bin/env python3
-
-#!/usr/bin/env python3
-
 """
-Safe polygon-based path planner that uses shrunk room polygon for navigation.
+Minimal SafePolygonPlanner.
+
+Produces a minimal LineString path using a shrunk room polygon perimeter.
+The path contains only key points: start, entry_on_perimeter, exit_on_perimeter, goal.
 """
 
 import math
 from typing import Optional, List, Tuple
-from shapely.geometry import Polygon, Point
+from shapely.geometry import Polygon, Point, LineString
 from shapely.ops import nearest_points
-
-from aerobot_qr_search.waypoints import WayPoint
 
 
 class SafePolygonPlanner:
-    """Path planner using shrunk polygon perimeter as safe path."""
-    
-    def __init__(self, 
-                 room_polygon: Polygon,
-                 safety_margin: float = 1.5):
-        """Initialize planner with room polygon.
-        
-        Args:
-            room_polygon: Room boundary polygon
-            safety_margin: Distance to shrink polygon for safety
-        """
+    """Planner that returns a minimal LineString following a shrunk polygon perimeter."""
+
+    def __init__(self, room_polygon: Polygon, default_margin: float = 1.5) -> None:
         self.room_polygon = room_polygon
-        self.safety_margin = safety_margin
-        
-        # Create safe polygon by shrinking
-        self.safe_polygon = room_polygon.buffer(-safety_margin)
-        
-        # Handle case where polygon becomes invalid after shrinking
-        if self.safe_polygon.is_empty or not self.safe_polygon.is_valid:
-            # Fall back to smaller margin
-            self.safe_polygon = room_polygon.buffer(-safety_margin * 0.5)
-            if self.safe_polygon.is_empty:
-                self.safe_polygon = room_polygon  # Last resort
-    
-    def find_nearest_point_on_perimeter(self, point: Tuple[float, float]) -> Tuple[float, float]:
-        """Find nearest point on safe polygon perimeter.
-        
-        Args:
-            point: (x, y) coordinate
-            
-        Returns:
-            Nearest point on perimeter
-        """
+        self.default_margin = default_margin
+        self.default_safe_polygon = self._make_safe_polygon(default_margin)
+
+    def _make_safe_polygon(self, margin: float) -> Polygon:
+        safe = self.room_polygon.buffer(-margin)
+        if safe.is_empty or not safe.is_valid:
+            safe = self.room_polygon.buffer(-margin * 0.5)
+            if safe.is_empty or not safe.is_valid:
+                safe = self.room_polygon
+        return safe
+
+    def _nearest_point_on_perimeter(self, safe_poly: Polygon, point: Tuple[float, float]) -> Tuple[float, float]:
         p = Point(point)
-        # Get the exterior ring of the polygon
-        perimeter = self.safe_polygon.exterior
-        
-        # Find nearest point on perimeter
+        perimeter = safe_poly.exterior
         nearest = nearest_points(p, perimeter)[1]
         return (nearest.x, nearest.y)
-    
-    def get_path_along_perimeter(self, 
-                                 start_point: Tuple[float, float],
-                                 end_point: Tuple[float, float],
-                                 waypoint_spacing: float = 1.0) -> List[Tuple[float, float]]:
-        """Get shortest path along perimeter between two points.
-        
-        Args:
-            start_point: Start point on perimeter
-            end_point: End point on perimeter
-            waypoint_spacing: Distance between waypoints
-            
-        Returns:
-            List of waypoints along perimeter
+
+    def find_path(self,
+                  start: Tuple[float, float],
+                  goal: Tuple[float, float],
+                  distance_from_wall: Optional[float] = None,
+                  tol: float = 1e-3) -> Optional[LineString]:
         """
-        perimeter = self.safe_polygon.exterior
-        
-        # Find positions along perimeter (as distances from start)
-        start_dist = perimeter.project(Point(start_point))
-        end_dist = perimeter.project(Point(end_point))
-        total_length = perimeter.length
-        
-        # Determine shortest direction (clockwise or counter-clockwise)
-        forward_dist = (end_dist - start_dist) % total_length
-        backward_dist = (start_dist - end_dist) % total_length
-        
-        if forward_dist <= backward_dist:
-            # Go forward
-            if end_dist > start_dist:
-                distances = self._generate_distances(start_dist, end_dist, waypoint_spacing)
-            else:
-                # Wrap around
-                distances = self._generate_distances(start_dist, total_length, waypoint_spacing)
-                distances.extend(self._generate_distances(0, end_dist, waypoint_spacing))
+        Compute a minimal safe LineString from start to goal.
+
+        Returns a LineString with points [start, entry, exit, goal] with small
+        duplicates removed. Returns None if a usable safe polygon cannot be built.
+        """
+        if distance_from_wall is None:
+            safe_poly = self.default_safe_polygon
         else:
-            # Go backward
-            if start_dist > end_dist:
-                distances = self._generate_distances_reverse(start_dist, end_dist, waypoint_spacing)
-            else:
-                # Wrap around
-                distances = self._generate_distances_reverse(start_dist, 0, waypoint_spacing)
-                distances.extend(self._generate_distances_reverse(total_length, end_dist, waypoint_spacing))
-        
-        # Convert distances to points
-        path = []
-        for dist in distances:
-            point = perimeter.interpolate(dist % total_length)
-            path.append((point.x, point.y))
-        
-        return path
-    
-    def _generate_distances(self, start: float, end: float, spacing: float) -> List[float]:
-        """Generate distances along path."""
-        distances = []
-        current = start
-        while current < end:
-            distances.append(current)
-            current += spacing
-        distances.append(end)
-        return distances
-    
-    def _generate_distances_reverse(self, start: float, end: float, spacing: float) -> List[float]:
-        """Generate distances along path in reverse."""
-        distances = []
-        current = start
-        while current > end:
-            distances.append(current)
-            current -= spacing
-        distances.append(end)
-        return distances
-    
-    def find_path(self, 
-                  start: WayPoint, 
-                  goal: WayPoint,
-                  waypoint_spacing: float = 1.0) -> Tuple[Optional[List[Tuple[float, float]]], 
-                                                          Optional[List[WayPoint]]]:
-        """Find safe path using polygon perimeter.
-        
-        Args:
-            start: Starting waypoint
-            goal: Goal waypoint
-            waypoint_spacing: Distance between waypoints
-            
-        Returns:
-            (path, waypoints) or (None, None) if failed
-        """
-        start_pos = (start.x, start.y)
-        goal_pos = (goal.x, goal.y)
-        
-        # Find entry and exit points on perimeter
-        entry_point = self.find_nearest_point_on_perimeter(start_pos)
-        exit_point = self.find_nearest_point_on_perimeter(goal_pos)
-        
-        # Build complete path
-        path = [start_pos]
-        waypoints = [start]
-        
-        # Add path to entry point if not already on perimeter
-        if math.hypot(entry_point[0] - start.x, entry_point[1] - start.y) > 0.1:
-            path.append(entry_point)
-            waypoints.append(WayPoint(
-                x=entry_point[0],
-                y=entry_point[1],
-                z=start.z,
-                relative_yaw_deg=0.0,
-                hold_time_seconds=0.0
-            ))
-        
-        # Add path along perimeter
-        if math.hypot(exit_point[0] - entry_point[0], exit_point[1] - entry_point[1]) > 0.1:
-            perimeter_path = self.get_path_along_perimeter(
-                entry_point, exit_point, waypoint_spacing
-            )
-            
-            # Skip first point if it's the same as entry
-            if perimeter_path and len(perimeter_path) > 1:
-                for point in perimeter_path[1:]:
-                    path.append(point)
-                    waypoints.append(WayPoint(
-                        x=point[0],
-                        y=point[1],
-                        z=start.z,
-                        relative_yaw_deg=0.0,
-                        hold_time_seconds=0.0
-                    ))
-        
-        # Add path from exit point to goal
-        if math.hypot(goal.x - exit_point[0], goal.y - exit_point[1]) > 0.1:
-            # Only add exit point if it's different from last waypoint
-            if not waypoints or math.hypot(
-                waypoints[-1].x - exit_point[0], 
-                waypoints[-1].y - exit_point[1]
-            ) > 0.1:
-                path.append(exit_point)
-                waypoints.append(WayPoint(
-                    x=exit_point[0],
-                    y=exit_point[1],
-                    z=goal.z,
-                    relative_yaw_deg=0.0,
-                    hold_time_seconds=0.0
-                ))
-        
-        # Add goal
-        path.append(goal_pos)
-        waypoints.pop(0)
-        waypoints.append(goal)
-        
-        return path, waypoints
+            safe_poly = self._make_safe_polygon(distance_from_wall)
+
+        if safe_poly.is_empty:
+            return None
+
+        entry_point = self._nearest_point_on_perimeter(safe_poly, start)
+        exit_point = self._nearest_point_on_perimeter(safe_poly, goal)
+
+        coords: List[Tuple[float, float]] = []
+        coords.append((float(start[0]), float(start[1])))
+
+        def almost_equal(a: Tuple[float, float], b: Tuple[float, float], eps: float = tol) -> bool:
+            return abs(a[0] - b[0]) <= eps and abs(a[1] - b[1]) <= eps
+
+        if not almost_equal(entry_point, coords[-1]):
+            coords.append((float(entry_point[0]), float(entry_point[1])))
+
+        if not almost_equal(exit_point, coords[-1]):
+            # If exit equals entry, avoid duplicating
+            coords.append((float(exit_point[0]), float(exit_point[1])))
+
+        if not almost_equal(goal, coords[-1]):
+            coords.append((float(goal[0]), float(goal[1])))
+
+        # Clean up possible consecutive duplicates
+        final_coords: List[Tuple[float, float]] = []
+        prev = None
+        for c in coords:
+            if prev is None or not almost_equal(c, prev):
+                final_coords.append(c)
+            prev = c
+
+        if len(final_coords) < 2:
+            return None
+
+        return LineString(final_coords)

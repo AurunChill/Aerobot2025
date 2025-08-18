@@ -2,14 +2,14 @@
 
 """Coordinate conversion utilities between local (drone) and global frames.
 
-Contains helper functions to convert offsets and waypoint lists between
-local drone coordinates and global ENU coordinates, plus a small utility
-to convert polar scan data (ranges, angles) to Cartesian points.
+Contains helper functions to convert offsets, LineString paths, and waypoint lists between
+local drone coordinates and global ENU coordinates, plus utilities for polar/Cartesian conversion.
 """
 
 import math
 
 import numpy as np
+from   shapely.geometry import LineString
 
 from   aerobot_qr_search.waypoints import WayPoint
 
@@ -102,6 +102,64 @@ class GlobalLocal:
         local_y = -dx * sin_yaw + dy * cos_yaw
 
         return local_x, local_y
+
+    @staticmethod
+    def linestring_to_global(line: LineString, origin_x: float, origin_y: float, 
+                           yaw_enu_deg: float) -> LineString:
+        """Convert a LineString from local to global coordinates.
+        
+        Transforms a LineString defined in local coordinates to global ENU coordinates
+        by rotating by yaw and translating by the origin position.
+        
+        Args:
+            line (LineString): LineString in local coordinates.
+            origin_x (float): Global X coordinate of the local origin.
+            origin_y (float): Global Y coordinate of the local origin.
+            yaw_enu_deg (float): Orientation of the local frame in ENU degrees.
+            
+        Returns:
+            LineString: New LineString in global coordinates.
+        """
+        if line.is_empty:
+            return LineString()
+        
+        global_coords = []
+        for x, y in line.coords:
+            global_x, global_y = GlobalLocal.local_to_global_at_position(
+                x, y, origin_x, origin_y, yaw_enu_deg
+            )
+            global_coords.append((global_x, global_y))
+        
+        return LineString(global_coords)
+    
+    @staticmethod
+    def linestring_to_local(line: LineString, origin_x: float, origin_y: float,
+                          yaw_enu_deg: float) -> LineString:
+        """Convert a LineString from global to local coordinates.
+        
+        Transforms a LineString defined in global ENU coordinates to local coordinates
+        relative to the given origin and orientation.
+        
+        Args:
+            line (LineString): LineString in global coordinates.
+            origin_x (float): Global X coordinate of the local origin.
+            origin_y (float): Global Y coordinate of the local origin.
+            yaw_enu_deg (float): Orientation of the local frame in ENU degrees.
+            
+        Returns:
+            LineString: New LineString in local coordinates.
+        """
+        if line.is_empty:
+            return LineString()
+        
+        local_coords = []
+        for x, y in line.coords:
+            local_x, local_y = GlobalLocal.global_to_local(
+                x, y, origin_x, origin_y, yaw_enu_deg
+            )
+            local_coords.append((local_x, local_y))
+        
+        return LineString(local_coords)
 
     @staticmethod
     def convert_waypoints_to_global(
@@ -198,3 +256,20 @@ class GlobalLocal:
         points = [(r * math.cos(theta), r * math.sin(theta))
                   for r, theta in zip(ranges, angles)]
         return np.array(points, dtype=float)
+    
+    @staticmethod
+    def build_path_to_point(from_x: float, from_y: float, to_x: float, to_y: float) -> LineString:
+        """Build a straight line path between two points.
+        
+        Args:
+            from_x (float): Starting X coordinate.
+            from_y (float): Starting Y coordinate.
+            to_x (float): Target X coordinate.
+            to_y (float): Target Y coordinate.
+            
+        Returns:
+            LineString: Straight path from start to target.
+        """
+        return LineString([(from_x, from_y), (to_x, to_y)])
+    
+    

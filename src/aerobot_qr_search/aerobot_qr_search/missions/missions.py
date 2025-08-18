@@ -3,29 +3,28 @@
 """
 Abstract base class for drone missions.
 
-Provides common waypoint management and defines interface for mission-specific behavior.
+Provides interface for mission-specific behavior without waypoint management.
 """
 
-from abc import ABC, abstractmethod
+from   abc import ABC, abstractmethod
+import time
+from   threading import Thread
 
-from aerobot_qr_search.drone import Drone
-from aerobot_qr_search.waypoints import WayPoint
+from   aerobot_qr_search.drone import Drone
 
 
 class Mission(ABC):
     """Abstract base class for all drone missions.
 
-    Defines the common interface and waypoint management for missions.
-    Subclasses implement specific mission behaviors while the MissionController
-    handles shared navigation logic.
+    Defines the interface for mission implementation with high-frequency
+    control loop through on_setpoint_callback.
 
     Attributes:
         name (str): Name of the mission.
         drone (Drone): Drone instance for hardware interaction.
-        waypoints (list[WayPoint]): List of waypoints for the mission.
-        waypoint_counter (int): Current waypoint being executed.
-        logger (Logger): Logger instance (set by MissionController).
-        is_finished (bool): Flag indicating if the mission is complete.
+        logger (Logger): Logger instance for status reporting.
+        is_running (bool): Flag indicating if the mission is active.
+        start_time (float): Timestamp when mission started.
     """
 
     def __init__(self, name: str, drone: Drone):
@@ -37,87 +36,110 @@ class Mission(ABC):
         """
         self.name = name
         self.drone = drone
-        self.waypoints: list[WayPoint] = []
-        self.waypoint_counter = 0
-        self.logger = None
-        self.is_finished = False
-        self.navigation_reset_required = False
+        self.logger = drone.logger
+        self.is_running = False
+        self.start_time = None
+        self.mission_thread = None
+        self.setpoint_timer = None
 
-    def add_waypoint(self, waypoint: WayPoint):
-        """Add a single waypoint to the mission.
-
-        Args:
-            waypoint (WayPoint): Waypoint to add.
-        """
-        self.waypoints.append(waypoint)
-        if self.logger:
-            self.logger.info(f"Added waypoint: x={waypoint.x:.2f}, y={waypoint.y:.2f}, z={waypoint.z:.2f}")
-
-    def add_waypoints(self, waypoints: list[WayPoint]):
-        """Add multiple waypoints to the mission.
-
-        Args:
-            waypoints (list[WayPoint]): List of waypoints to add.
-        """
-        self.waypoints.extend(waypoints)
-        if self.logger:
-            self.logger.info(f"Added {len(waypoints)} waypoints")
-
-    def clear_waypoints(self):
-        """Clear all waypoints and reset the counter."""
-        old_count = len(self.waypoints)
-        old_counter = self.waypoint_counter
-        self.waypoints.clear()
-        self.waypoint_counter = 0  
-        self.navigation_reset_required = True
+    def start(self):
+        """Start the mission execution."""
+        if self.is_running:
+            self.logger.warning(f"Mission {self.name} is already running")
+            return
         
-        if self.logger and (old_count > 0 or old_counter > 0):
-            self.logger.info(f"Cleared {old_count} waypoints, reset counter from {old_counter} to 0")
-
-    def reset_waypoint_counter(self):
-        """Reset waypoint counter to 0."""
-        old_counter = self.waypoint_counter
-        self.waypoint_counter = 0
-        if self.logger and old_counter > 0:
-            self.logger.info(f"Reset waypoint counter from {old_counter} to 0")
-
-    def advance_waypoint_counter(self):
-        """Advance to the next waypoint."""
-        self.waypoint_counter += 1
-        if self.logger:
-            self.logger.info(f"Advanced to waypoint {self.waypoint_counter + 1}")
-
-    def get_current_waypoint(self) -> WayPoint:
-        """Get the current waypoint if valid.
+        self.logger.info(f"Starting mission: {self.name}")
+        self.is_running = True
+        self.start_time = time.time()
         
-        If waypoint_counter exceeds available waypoints, returns the last waypoint
-        to maintain position while mission adds new waypoints.
+        # Start mission in separate thread
+        self.mission_thread = Thread(target=self._run_mission, daemon=True)
+        self.mission_thread.start()
+    
+    def stop(self):
+        """Stop the mission execution."""
+        if not self.is_running:
+            return
+        
+        self.logger.info(f"Stopping mission: {self.name}")
+        self.is_running = False
+        
+        # Stop drone movement
+        self.drone.stop_movement()
+        
+        # Call mission cleanup
+        self.on_mission_end()
+    
+    def _run_mission(self):
+        """Main mission execution loop."""
+        try:
+            # Initialize OFFBOARD mode
+            self._initialize_offboard()
+            
+            # Call mission start callback
+            self.on_mission_start()
+            
+            # Start high-frequency setpoint loop
+            self._start_setpoint_loop()
+            
+            # Keep mission running
+            while self.is_running:
+                time.sleep(0.1)
+                
+        except Exception as e:
+            self.logger.error(f"Mission error: {e}")
+            self.stop()
+    
+    def _initialize_offboard(self):
+        """Initialize OFFBOARD mode and arm the drone."""
+        self.logger.info("Initializing OFFBOARD mode...")
+        
+        # Send initial setpoints to establish stream
+        for _ in range(10):
+            self.drone.position_sp.publish_setpoint(0, 0, 2, 0)
+            time.sleep(0.1)
+        
+        # Set OFFBOARD mode
+        if not self.drone.set_mode_client.set_offboard_mode():
+            raise RuntimeError("Failed to set OFFBOARD mode")
+        
+        # Arm the drone
+        if not self.drone.arming_client.arm():
+            raise RuntimeError("Failed to arm drone")
+        
+        self.logger.info("OFFBOARD mode active and drone armed")
+    
+    def _start_setpoint_loop(self):
+        """Start the high-frequency setpoint publishing loop."""
+        def setpoint_callback():
+            while self.is_running:
+                # Update drone navigation state
+                self.drone.update_navigation()
+                
+                # Call mission-specific callback
+                self.on_setpoint_callback()
+                
+                # 20Hz update rate
+                time.sleep(0.05)
+        
+        # Start setpoint thread
+        setpoint_thread = Thread(target=setpoint_callback, daemon=True)
+        setpoint_thread.start()
+    
+    def get_elapsed_time(self) -> float:
+        """Get elapsed time since mission start.
         
         Returns:
-            WayPoint: Current waypoint, last waypoint if counter exceeds list, or None if no waypoints.
+            float: Elapsed time in seconds.
         """
-        if not self.waypoints:
-            return None
-        
-        # Если счетчик превышает количество waypoints, возвращаем последний
-        if self.waypoint_counter >= len(self.waypoints):
-            return self.waypoints[-1]  # ✅ Повторяем последний waypoint
-        
-        return self.waypoints[self.waypoint_counter]
-
-    def get_waypoint_count(self) -> int:
-        """Get the current number of waypoints.
-
-        Returns:
-            int: Number of waypoints in the mission.
-        """
-        return len(self.waypoints)
+        if self.start_time is None:
+            return 0.0
+        return time.time() - self.start_time
 
     @abstractmethod
     def on_mission_start(self):
         """Called when mission starts - setup mission-specific resources."""
-        self.is_finished = False
-        self.waypoint_counter = 0
+        pass
 
     @abstractmethod
     def on_setpoint_callback(self):
@@ -125,15 +147,6 @@ class Mission(ABC):
         pass
 
     @abstractmethod
-    def on_waypoint_reached(self, waypoint_index: int):
-        """Called when a waypoint is reached - mission-specific actions.
-
-        Args:
-            waypoint_index (int): Index of the reached waypoint.
-        """
+    def on_mission_end(self):
+        """Called when mission ends - cleanup mission-specific resources."""
         pass
-
-    @abstractmethod
-    def on_mission_complete(self):
-        """Called when mission completes - cleanup mission-specific resources."""
-        self.is_finished = True
