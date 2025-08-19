@@ -392,7 +392,6 @@ class Visualizer:
             gaps (list, optional): list of detected gaps in the environment.
             room_polygon (object, optional): Polygon representing detected room boundaries.
             scan_path (object, optional): Path for scanning operations.
-            waypoints (list, optional): list of navigation waypoints.
         """
         if not ranges or not angles:
             return
@@ -448,7 +447,6 @@ class Visualizer:
         
         Args:
             path (list): list of path coordinates.
-            waypoints (list, optional): Associated waypoints for the path.
             title (str): Display title for the path.
             color (str): Color for path visualization.
         """
@@ -968,7 +966,7 @@ def _draw_paths(lidar_ax: plt.Axes, paths: list) -> None:
     
     Args:
         lidar_ax (plt.Axes): Lidar axis to draw on.
-        paths (list): list of path tuples (path, waypoints, title, color).
+        paths (list): list of path tuples (path, title, color).
     """
     try:
         for (path, title, color) in paths:
@@ -979,12 +977,11 @@ def _draw_paths(lidar_ax: plt.Axes, paths: list) -> None:
 
 def _draw_single_path(lidar_ax: plt.Axes, path: list, 
                      title: str, color: str) -> None:
-    """Draw a single path with its waypoints.
+    """Draw a single path
     
     Args:
         lidar_ax (plt.Axes): Lidar axis to draw on.
         path (list): Path coordinates.
-        waypoints (list): Associated waypoints.
         title (str): Path title for legend.
         color (str): Path color.
     """

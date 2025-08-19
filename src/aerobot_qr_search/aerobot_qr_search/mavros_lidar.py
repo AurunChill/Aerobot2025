@@ -4,8 +4,7 @@
 
 Provides a LaserScan subscriber wrapper that detects doorway gaps,
 builds a room polygon with virtual walls, and generates coverage and
-perimeter paths. The class integrates with a Visualizer and converts
-paths to waypoints via external utilities.
+perimeter paths. The class integrates with a Visualizer
 """
 
 from   dataclasses import dataclass
@@ -20,7 +19,6 @@ from   shapely.geometry import Polygon, LineString, MultiPolygon, Point
 
 from   aerobot_qr_search.mavros_sensors import MavrosSensor
 from   aerobot_qr_search.visualizer import Visualizer
-from   aerobot_qr_search.waypoints import WayPoint, path_to_waypoints
 
 
 @dataclass
@@ -558,62 +556,11 @@ class Lidar(MavrosSensor):
         corner_points.append(end)
         return corner_points
 
-    def perimeter_path(self, poly: Polygon, safety_margin: float = 1.0,
-                       waypoint_spacing: float = 0.5, clockwise: bool = True) -> LineString:
-        """Generate an inner-perimeter path along polygon exterior.
-
-        Args:
-            poly (Polygon): Room polygon.
-            safety_margin (float): Safety margin from walls (meters).
-            waypoint_spacing (float): Desired waypoint spacing (meters).
-            clockwise (bool): Travel direction; True = clockwise.
-
-        Returns:
-            LineString: Perimeter path as a connected polyline.
-        """
-        safe_poly = poly.buffer(-safety_margin)
-        if safe_poly.is_empty:
-            print(f"Area too small for safety margin {safety_margin}m")
-            return LineString()
-
-        if isinstance(safe_poly, MultiPolygon):
-            safe_poly = max(safe_poly.geoms, key=lambda p: p.area)
-
-        coords = list(safe_poly.exterior.coords)
-        if coords and coords[0] == coords[-1]:
-            coords = coords[:-1]
-
-        if not clockwise:
-            coords.reverse()
-
-        coords.append(coords[0])
-        path_points = []
-
-        for i in range(len(coords) - 1):
-            p1 = coords[i]
-            p2 = coords[i + 1]
-            dist = Point(p1).distance(Point(p2))
-
-            if dist > waypoint_spacing:
-                num_points = int(dist / waypoint_spacing)
-                for j in range(num_points):
-                    t = j / num_points
-                    x = p1[0] + (p2[0] - p1[0]) * t
-                    y = p1[1] + (p2[1] - p1[1]) * t
-                    path_points.append((x, y))
-            else:
-                path_points.append(p1)
-
-        if path_points:
-            path_points.append(coords[-1])
-
-        return LineString(path_points) if len(path_points) > 1 else LineString()
-
     def get_room_data(self, 
         distance_from_wall: float = 1,
         b_step: float = 0.8, b_angle: float = 0.0
         ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString]:
-        """Process the current scan and produce room geometry, path, and waypoints.
+        """Process the current scan and produce room geometry, path.
 
         Изменено: вызывает filtrate_find_gaps (manhattan-подход) и затем filtrate_gaps
         для отсева candidate gaps, которые не имеют стен около обоих концов.
@@ -637,8 +584,7 @@ class Lidar(MavrosSensor):
             gaps = []
             room_polygon = LineString()
             path = LineString()
-            waypoints = []
-            return ranges, angles, gaps, room_polygon, path, waypoints
+            return ranges, angles, gaps, room_polygon, path
 
         # shift scan
         ranges, angles = self.get_shifted_to_min_data(ranges=ranges, angles=angles)
@@ -659,7 +605,7 @@ class Lidar(MavrosSensor):
         room_polygon = self.create_room_polygon(filtered_ranges, filtered_angles)
         self.room_polygon = room_polygon
 
-        # build path and waypoints as before
+        # build path
         path = self.boustrophedon_path(
             room_polygon, b_step, b_angle,
             safety_margin=distance_from_wall,
@@ -672,6 +618,61 @@ class Lidar(MavrosSensor):
 
         # Return the shifted raw ranges/angles, the kept_gaps, and geometry
         return ranges, angles, kept_gaps, room_polygon, path
+    
+
+    def get_view_gap(self, drone_yaw_enu: float, view_deg_enu: float, fov_deg: int = 90) -> Optional[Gap]:
+        """
+        Scans in a limited "Field of Interest" around a specific global angle
+        and returns the most prominent gap found. The drone's current yaw must be provided.
+
+        Args:
+            drone_yaw_enu (float): The current absolute yaw of the drone in ENU degrees.
+            view_deg_enu (float): The absolute ENU angle (in degrees) to look at.
+            fov_deg (int): The total field of view in degrees to scan (e.g., 90 means +/- 45°).
+
+        Returns:
+            Optional[Gap]: The widest Gap object found in the FoV, or None if no gap is found.
+        """
+        self.logger.info(f"Performing a focused scan at {view_deg_enu:.1f}° ENU with a {fov_deg}° FoV.")
+        
+        full_ranges = self.get_ranges()
+        full_angles_rad = self.get_angles()
+        
+        view_ranges = []
+        view_angles = []
+
+        half_fov = fov_deg / 2.0
+        for r, angle_rad in zip(full_ranges, full_angles_rad):
+            if not math.isfinite(r):
+                continue
+            
+            scan_point_deg_enu = (drone_yaw_enu + math.degrees(angle_rad) + 360) % 360
+            
+            angle_diff = abs(scan_point_deg_enu - view_deg_enu)
+            if angle_diff > 180:
+                angle_diff = 360 - angle_diff
+            
+            if angle_diff <= half_fov:
+                view_ranges.append(r)
+                view_angles.append(angle_rad)
+        
+        if len(view_ranges) < 10:
+            self.logger.warning("Not enough LiDAR points in the focused view to detect a gap.")
+            return None
+
+        filtered_r, filtered_a, candidate_gaps = self.filtrate_find_gaps(
+            ranges=view_ranges, angles=view_angles
+        )
+        final_gaps = self.filtrate_gaps(filtered_r, filtered_a, candidate_gaps)
+
+        if not final_gaps:
+            self.logger.warning("No gaps found in the focused view.")
+            return None
+
+        best_gap = max(final_gaps, key=lambda g: g.width)
+        self.logger.info(f"Focused scan found a gap with width {best_gap.width:.2f}m.")
+        
+        return best_gap
 
     def print_full_info(self) -> None:
         """Log a readable dump of the latest LiDAR metadata and stats."""

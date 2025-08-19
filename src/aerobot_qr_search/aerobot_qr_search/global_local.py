@@ -2,7 +2,7 @@
 
 """Coordinate conversion utilities between local (drone) and global frames.
 
-Contains helper functions to convert offsets, LineString paths, and waypoint lists between
+Contains helper functions to convert offsets, LineString paths between
 local drone coordinates and global ENU coordinates, plus utilities for polar/Cartesian conversion.
 """
 
@@ -10,8 +10,6 @@ import math
 
 import numpy as np
 from   shapely.geometry import LineString
-
-from   aerobot_qr_search.waypoints import WayPoint
 
 
 class GlobalLocal:
@@ -162,87 +160,6 @@ class GlobalLocal:
         return LineString(local_coords)
 
     @staticmethod
-    def convert_waypoints_to_global(
-        waypoints: list[WayPoint],
-        yaw_enu_deg: float,
-        position_xy: tuple[float, float]
-    ) -> list[WayPoint]:
-        """Convert a list of local WayPoint objects into global WayPoint objects.
-
-        The local waypoints are interpreted in the drone-local XY frame and are
-        rotated by `yaw_enu_deg` and translated by `position_xy` to produce
-        global ENU coordinates. The waypoint Z, relative yaw and hold time are
-        preserved.
-
-        Args:
-            waypoints (list[WayPoint]): Local waypoints to convert.
-            yaw_enu_deg (float): Yaw of the local frame in ENU degrees.
-            position_xy (tuple): (px, py) global position of the local origin.
-
-        Returns:
-            list[WayPoint]: New list of WayPoint objects expressed in global coordinates.
-        """
-        yaw_rad = math.radians(yaw_enu_deg)
-        c, s = math.cos(yaw_rad), math.sin(yaw_rad)
-        global_wps: list[WayPoint] = []
-        px, py = position_xy
-
-        for wp in waypoints:
-            x, y = wp.x, wp.y
-            gx = px + x * c - y * s
-            gy = py + x * s + y * c
-
-            global_wps.append(
-                WayPoint(
-                    x=gx,
-                    y=gy,
-                    z=wp.z,
-                    relative_yaw_deg=wp.relative_yaw_deg,
-                    hold_time_seconds=wp.hold_time_seconds
-                )
-            )
-
-        return global_wps
-    
-    @staticmethod
-    def convert_waypoints_to_local(
-        waypoints: list[WayPoint],
-        origin_x: float,
-        origin_y: float, 
-        origin_yaw_enu_deg: float
-    ) -> list[WayPoint]:
-        """Convert global waypoints to local coordinates.
-
-        Transforms a list of global WayPoint objects into local coordinates 
-        relative to a given origin. The transformation uses the specified 
-        origin coordinates and yaw angle in the ENU frame.
-
-        Args:
-            waypoints (list[WayPoint]): Global waypoints to convert.
-            origin_x (float): X coordinate of the origin.
-            origin_y (float): Y coordinate of the origin.
-            origin_yaw_enu_deg (float): Yaw of the origin in ENU degrees.
-
-        Returns:
-            list[WayPoint]: New list of WayPoint objects in local coordinates.
-        """
-        local_wps = []
-        for wp in waypoints:
-            local_x, local_y = GlobalLocal.global_to_local(
-                wp.x, wp.y, origin_x, origin_y, origin_yaw_enu_deg
-            )
-            local_wps.append(
-                WayPoint(
-                    x=local_x,
-                    y=local_y,
-                    z=wp.z,
-                    relative_yaw_deg=wp.relative_yaw_deg,
-                    hold_time_seconds=wp.hold_time_seconds
-                )
-            )
-        return local_wps
-
-    @staticmethod
     def get_cartesian_points(ranges: list[float], angles: list[float]) -> np.ndarray:
         """Convert polar scan (ranges, angles) to Cartesian (x, y) points.
 
@@ -272,4 +189,34 @@ class GlobalLocal:
         """
         return LineString([(from_x, from_y), (to_x, to_y)])
     
-    
+    @staticmethod
+    def gap_to_global(gap, origin_x: float, origin_y: float, yaw_enu_deg: float):
+        """Convert a Gap from local to global coordinates.
+        
+        Args:
+            gap: Gap object with local coordinates (x1, y1, x2, y2)
+            origin_x: Global X coordinate of the local origin
+            origin_y: Global Y coordinate of the local origin  
+            yaw_enu_deg: Orientation of the local frame in ENU degrees
+            
+        Returns:
+            Gap: New Gap object with global coordinates
+        """
+        # Avoid circular import by importing locally
+        from aerobot_qr_search.mavros_lidar import Gap
+        
+        # Transform both boundary points to global
+        global_x1, global_y1 = GlobalLocal.local_to_global_at_position(
+            gap.x1, gap.y1, origin_x, origin_y, yaw_enu_deg
+        )
+        global_x2, global_y2 = GlobalLocal.local_to_global_at_position(
+            gap.x2, gap.y2, origin_x, origin_y, yaw_enu_deg
+        )
+        
+        # Create new Gap with global coordinates
+        return Gap(
+            x1=global_x1, y1=global_y1,
+            x2=global_x2, y2=global_y2,
+            start_idx=gap.start_idx,
+            end_idx=gap.end_idx
+        )

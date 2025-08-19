@@ -26,7 +26,7 @@ Abstract Mission
 QR Mission
 ~~~~~~~~~~
 
-.. automodule:: aerobot_qr_search.missions.qr_mission
+.. automodule:: aerobot_qr_search.missions.qr_miss
    :members:
    :undoc-members:
    :private-members:
@@ -121,12 +121,3 @@ Visualizer
    :undoc-members:
    :private-members:
    :show-inheritance:
-
-
-Waypoints
----------
-
-.. automodule:: aerobot_qr_search.waypoints
-   :members:
-   :private-members:
-   :show-inheritance:                              

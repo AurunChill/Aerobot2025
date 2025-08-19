@@ -14,7 +14,6 @@ from   rclpy.node import Node
 
 from   aerobot_qr_search.drone import Drone
 from   aerobot_qr_search.missions.debug_mission import DebugMission
-from   aerobot_qr_search.missions.qr_mission import QRMission
 from   aerobot_qr_search.missions.qr_miss import QrMiss
 from   aerobot_qr_search.visualizer import Visualizer
 

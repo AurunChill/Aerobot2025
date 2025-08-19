@@ -3,7 +3,7 @@
 """
 Abstract base class for drone missions.
 
-Provides interface for mission-specific behavior without waypoint management.
+Provides interface for mission-specific behavior.
 """
 
 from   abc import ABC, abstractmethod
