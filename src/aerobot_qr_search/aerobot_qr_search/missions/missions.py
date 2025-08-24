@@ -64,9 +64,6 @@ class Mission(ABC):
         self.logger.info(f"Stopping mission: {self.name}")
         self.is_running = False
         
-        # Stop drone movement
-        self.drone.stop_movement()
-        
         # Call mission cleanup
         self.on_mission_end()
     
@@ -113,8 +110,6 @@ class Mission(ABC):
         """Start the high-frequency setpoint publishing loop."""
         def setpoint_callback():
             while self.is_running:
-                # Update drone navigation state
-                self.drone.update_navigation()
                 
                 # Call mission-specific callback
                 self.on_setpoint_callback()

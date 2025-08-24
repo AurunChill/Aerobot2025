@@ -1,67 +1,32 @@
-#!/usr/bin/env python3
-
-"""
-Main entry point for Aerobot QR Search ROS2 application.
-
-Initializes and runs the drone mission controller for QR code search operations.
-"""
-
-import cv2
-from   threading import Timer
+from threading import Timer
 
 import rclpy
-from   rclpy.node import Node
+from rclpy.node import Node
+import cv2
 
-from   aerobot_qr_search.drone import Drone
-from   aerobot_qr_search.missions.debug_mission import DebugMission
-from   aerobot_qr_search.missions.qr_miss import QrMiss
-from   aerobot_qr_search.visualizer import Visualizer
+from aerobot_qr_search.drone import Drone
+from aerobot_qr_search.missions.qr_miss import QrMiss
+from aerobot_qr_search.missions.debug_mission import DebugMission
+from aerobot_qr_search.visualizer import Visualizer
 
 
 class AerobotQrSearch(Node):
-    """ROS2 node for managing Aerobot QR search operations.
-
-    Handles initialization of visualizer, drone, mission, and controller.
-    Supports both standard QR mission and debug mode.
-
-    Attributes:
-        visualizer (Visualizer): Visualization handler for sensor data.
-    """
-
-    def __init__(self, drone_name: str = 'uav1', is_debugging: bool = False):
-        """Initialize the AerobotQrSearch node.
-
-        Sets up visualizer, drone, mission selection, and starts the mission controller.
-
-        Args:
-            drone_name (str, optional): Name of the drone. Defaults to 'uav1'.
-            is_debugging (bool, optional): Enable debug mission mode.
-                                           Defaults to False.
-        """
+    def __init__(self, drone_name: str = 'uav1', debug: bool = False):
         super().__init__('aerobot_qr_search')
-        self.visualizer = Visualizer()
-        self.visualizer.start()
+        # self.visualizer = Visualizer()
+        # self.visualizer.start()
         drone = Drone(
-            drone_name=drone_name,
+            drone_name=drone_name, 
             node=self,
-            visualizer=self.visualizer
+            # visualizer=self.visualizer
         )
-        mission = QrMiss(drone=drone)
-        if is_debugging:
-            mission = DebugMission(drone=drone)
-        Timer(2.0, mission.start).start()
+        mission = DebugMission(drone=drone) if debug else QrMiss(drone=drone)
+        Timer(5.0, mission.start).start()
 
 
 def main(args=None):
-    """Main entry point for running the Aerobot QR Search node.
-
-    Initializes ROS2, spins the node, and handles shutdown.
-
-    Args:
-        args (list, optional): Command-line arguments. Defaults to None.
-    """
     rclpy.init(args=args)
-    navigator = AerobotQrSearch(is_debugging=False)
+    navigator = AerobotQrSearch(debug=False)
     try:
         rclpy.spin(navigator)
     except KeyboardInterrupt:

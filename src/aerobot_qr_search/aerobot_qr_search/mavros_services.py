@@ -114,50 +114,6 @@ class ArmingClient(MavrosService):
         return self.call_service(arm=False)
 
 
-class TakeoffClient(MavrosService):
-    """Client wrapper for the takeoff service (/mavros/cmd/takeoff)."""
-
-    TOPIC = '/mavros/cmd/takeoff'
-
-    def __init__(self, drone_name: str, node: Node) -> None:
-        """Initialize the takeoff client."""
-        self.srv_type = CommandTOL
-        super().__init__(drone_name=drone_name, node=node)
-
-    def call_service(self, altitude: float = 2.5, latitude: float = 0.0,
-                     longitude: float = 0.0, min_pitch: float = 0.0,
-                     yaw: float = 0.0) -> bool:
-        """Request takeoff to a given altitude.
-
-        Args:
-            altitude: Target altitude in meters.
-            latitude: Latitude to include in the request (optional).
-            longitude: Longitude to include in the request (optional).
-            min_pitch: Minimum pitch for takeoff.
-            yaw: Desired yaw after takeoff.
-
-        Returns:
-            True on success, False otherwise.
-        """
-        request = CommandTOL.Request()
-        request.altitude = float(altitude)
-        request.latitude = float(latitude)
-        request.longitude = float(longitude)
-        request.min_pitch = float(min_pitch)
-        request.yaw = float(yaw)
-
-        response = self._execute_service_call(request)
-        if response:
-            success = response.success
-            self.logger.info(f'Takeoff to {altitude}m: {"SUCCESS" if success else "FAILED"}')
-            return success
-        return False
-
-    def takeoff(self, altitude: float = 2.5) -> bool:
-        """Convenience: take off to the specified altitude."""
-        return self.call_service(altitude=altitude)
-
-
 class LandClient(MavrosService):
     """Client wrapper for the land service (/mavros/cmd/land)."""
 

@@ -1,28 +1,29 @@
 #!/usr/bin/env python3
 
 import math
-import time
 
 from rclpy.node import Node
 from shapely.geometry import LineString, Point
 
-from aerobot_qr_search.mavros_sensors import (
-    IMU_Sensor, Magnetometer, Barometer, GPS_Sensor,
-    LocalPositionSensor
-)
+from aerobot_qr_search.mavros_sensors import InfoSensor
 from aerobot_qr_search.mavros_lidar import Lidar
 from aerobot_qr_search.mavros_cams import CameraQR, CameraQRDown, DepthCamera, DepthCloud
-from aerobot_qr_search.mavros_services import (
-    ArmingClient, LandClient, TakeoffClient, SetModeClient
-)
-from aerobot_qr_search.mavros_setpoints import (
-    PositionSetpoint, VelocitySetpoint, AttitudeSetpoint,
-    ThrustSetpoint, NavigationSetpoints, DroneLimits
-)
+from aerobot_qr_search.mavros_services import ArmingClient, LandClient, SetModeClient
+from aerobot_qr_search.mavros_setpoints import PositionSetpoint, VelocitySetpoint
 from aerobot_qr_search.visualizer import Visualizer
 
 
 class Drone:
+    MAX_HORIZONTAL_SPEED = 20.0 # m/s
+    MAX_VERTICAL_SPEED = 12.0 # m/s
+    SAFE_HORIZONTAL_SPEED = 3.0 # m/s
+    SAFE_VERTICAL_SPEED = 12.0 # m/s
+
+    SLOW_DOWN_YAW_ANGLE = 45
+    HEIGHT_ERROR_DIST = 1.0 
+    YAW_ERROR_DEG = 5.0
+    STABLE_ERROR_ANGLE = 5.0
+
     def __init__(self, drone_name: str, node: Node, visualizer: Visualizer = None):
         self.drone_name = drone_name
         self.node = node
@@ -30,25 +31,55 @@ class Drone:
         self.visualizer = visualizer
         
         # Line-based navigation state
-        self.current_path: LineString | None = None
-        self.path_height: float = 2.0
-        self.path_speed: float = 0.5  # Fraction of max speed
-        self.path_start_time: float | None = None
-        self.path_progress: float = 0.0  # Distance along path
-        self.target_yaw: float | None = None  # Target yaw for rotation
-        self.rotation_system: str = 'enu'  # Coordinate system for rotation
-        self.rotated: bool = True  # True when rotation is complete or no rotation needed
+        self.path: LineString | None = None
+        self.progress: float = 0.0
+        self.height: float = 0.0
+        self.safe_speed: bool = False
+
+        self.target_yaw: float = None
+        self.hold_yaw: float = None
+        self.yaw_system: str = None
         
         self.init_sensors()
         self.init_services()
         self.init_setpoints()
 
+    @property
+    def max_horizontal_speed(self) -> float:
+        return self.MAX_HORIZONTAL_SPEED if not self.safe_speed else self.SAFE_HORIZONTAL_SPEED
+    
+    @property
+    def max_vertical_speed(self) -> float:
+        return self.MAX_VERTICAL_SPEED if not self.safe_speed else self.SAFE_VERTICAL_SPEED
+    
+    @property
+    def at_height(self) -> bool:
+        return self.height + 0.1 > self.info_sens.position.z > self.height - 0.1
+    
+    @property
+    def ready(self) -> bool:
+        return self.info_sens.data is not None
+    
+    @property
+    def stable(self) -> bool:
+        pitch_check = abs(self.info_sens.pitch) < self.STABLE_ERROR_ANGLE
+        roll_check = abs(self.info_sens.roll) < self.STABLE_ERROR_ANGLE
+        return pitch_check and roll_check
+    
+    @property
+    def at_end(self) -> bool:
+        point = Point(self.info_sens.position.x, self.info_sens.position.y)
+        end = Point(self.path.coords[-1][0], self.path.coords[-1][1])
+        dx, dy = end.x - point.x, end.y - point.y
+        distance = math.sqrt(dx**2 + dy**2)
+        return self.progress > 0.95 and distance < 0.5
+    
+    @property
+    def rotated(self) -> bool:
+        return self.target_yaw is None
+
     def init_sensors(self):
-        self.imu_sensor = IMU_Sensor(drone_name=self.drone_name, node=self.node)
-        self.loc_pos_sensor = LocalPositionSensor(drone_name=self.drone_name, node=self.node)
-        self.magnetometer = Magnetometer(drone_name=self.drone_name, node=self.node)
-        self.barometer = Barometer(drone_name=self.drone_name, node=self.node)
-        self.gps_sensor = GPS_Sensor(drone_name=self.drone_name, node=self.node)
+        self.info_sens = InfoSensor(drone_name=self.drone_name, node=self.node)
         self.lidar = Lidar(drone_name=self.drone_name, node=self.node, visualizer=self.visualizer)
         self.camera = CameraQR(drone_name=self.drone_name, node=self.node, visualizer=self.visualizer)
         self.camera_down = CameraQRDown(drone_name=self.drone_name, node=self.node, visualizer=self.visualizer)
@@ -58,277 +89,77 @@ class Drone:
     def init_services(self):
         self.arming_client = ArmingClient(drone_name=self.drone_name, node=self.node)
         self.land_client = LandClient(drone_name=self.drone_name, node=self.node)
-        self.takeoff_client = TakeoffClient(drone_name=self.drone_name, node=self.node)
         self.set_mode_client = SetModeClient(drone_name=self.drone_name, node=self.node)
 
     def init_setpoints(self):
         self.position_sp = PositionSetpoint(drone_name=self.drone_name, node=self.node)
-        self.velocity_sp = VelocitySetpoint(drone_name=self.drone_name, node=self.node)
-        self.attitude_sp = AttitudeSetpoint(drone_name=self.drone_name, node=self.node)
-        self.thrust_sp = ThrustSetpoint(drone_name=self.drone_name, node=self.node)
-        self.navigation_sp = NavigationSetpoints(drone_name=self.drone_name, node=self.node)
+        self.velocity_sp = VelocitySetpoint(drone_name=self.drone_name, node=self.node)    
 
-    def move_along(self, path: LineString, height: float = 2.0, speed: int = 50):
-        # Interrupt current path if exists
-        if self.current_path is not None:
-            self.logger.info("Interrupting current path for new path")
-            self.velocity_sp.hover()  # Quick stop
-            time.sleep(0.1)  # Brief pause for deceleration
-        
-        # Set new path parameters
-        self.current_path = path
-        self.path_height = height
-        self.path_speed = min(100, max(0, speed)) / 100.0  # Clamp to 0-1
-        self.path_start_time = time.time()
-        self.path_progress = 0.0
-        
-        self.logger.info(f"Starting movement along path with {len(path.coords)} points at {speed}% speed")
-    
-    def abs_rotate_to(self, degree: float, system: str = 'enu'):
-        # Получаем текущий угол
-        if system.lower() == 'ned':
-            current_yaw = self.imu_sensor.get_yaw_NED()
-        else:
-            current_yaw = self.imu_sensor.get_yaw_ENU()
-        
-        target_angle = degree % 360
-        
-        # Вычисляем кратчайший путь и устанавливаем target с учетом этого
-        yaw_diff = target_angle - current_yaw
-        while yaw_diff > 180:
-            yaw_diff -= 360
-        while yaw_diff < -180:
-            yaw_diff += 360
-        
-        # ИСПРАВЛЕНО: target_yaw = текущий + кратчайшая разность
-        self.target_yaw = current_yaw + yaw_diff
-        
-        self.rotation_system = system.lower()
-        self.rotated = False
-        
-        self.logger.info(f"Rotation: {current_yaw:.1f}° → {degree:.1f}° via {yaw_diff:.1f}° (target: {self.target_yaw:.1f}°)")
-    
-    def rotate_to(self, degree: float, system: str = 'enu'):
-        if system.lower() == 'ned':
-            current_yaw = self.imu_sensor.get_yaw_NED()
-            target_yaw = (current_yaw + degree) % 360
-            self.abs_rotate_to(target_yaw, 'ned')
-            self.logger.info(f"Rotating {degree:.1f}° relative to current orientation")
-            return
-        current_yaw = self.imu_sensor.get_yaw_ENU()
-        target_yaw = (current_yaw + degree) % 360
-        self.abs_rotate_to(target_yaw, 'enu')
-        self.logger.info(f"Rotating {degree:.1f}° relative to current orientation")
-    
-    def is_rotation_complete(self, tolerance: float = 2.0) -> bool:
-        # If no target rotation set, rotation is "complete"
-        if self.target_yaw is None:
-            return True
-        
-        # Get current yaw from sensors
-        try:
-            if self.rotation_system == 'ned':
-                current_yaw = self.imu_sensor.get_yaw_NED()
-            else:
-                current_yaw = self.imu_sensor.get_yaw_ENU()
-        except (AttributeError, TypeError):
-            # If sensors not available, fall back to flag
-            return self.rotated
-        
-        # Calculate angular difference
-        yaw_error = abs(self.target_yaw - current_yaw)
-        
-        # Handle wrap-around (e.g., 359° to 1° should be 2°, not 358°)
-        if yaw_error > 180:
-            yaw_error = 360 - yaw_error
-        
-        # Check if within tolerance
-        is_complete = yaw_error <= tolerance
-        
-        # Update the rotated flag based on sensor check
-        if is_complete and not self.rotated:
-            self.rotated = True
-            self.logger.debug(f"Rotation complete: reached {current_yaw:.1f}° (target: {self.target_yaw:.1f}°)")
-        
-        return is_complete
-    
-    def take_off(self, height: float) -> bool:
-        # Get current position
-        current_pos = self.loc_pos_sensor.get_position()
-        current_height = current_pos.z
-        
-        # Calculate height error
-        height_error = height - current_height
-        
-        # Check if reached target height (within tolerance)
-        if abs(height_error) < 0.3:  # 30cm tolerance
-            # Hover at target height
-            self.velocity_sp.hover()
-            self.logger.debug(f"Takeoff complete at {current_height:.1f}m (target: {height}m)")
-            return True
-        
-        # Calculate vertical velocity
-        if height_error > 0:
-            # Need to go up - use maximum safe vertical speed
-            vz = DroneLimits.SAFE_VERTICAL_SPEED  # Typically 5 m/s
-        else:
-            # Need to go down (if current height is above target)
-            vz = -min(DroneLimits.SAFE_VERTICAL_SPEED, abs(height_error) * 2.0)
-        # Command vertical velocity while maintaining position
-        self.velocity_sp.publish_setpoint(0, 0, vz, 0)
-        
-        return False
-    
-    def stop_movement(self):
-        self.current_path = None
-        self.target_yaw = None
-        self.rotated = True  # No active rotation
-        self.velocity_sp.hover()
-        self.logger.info("Stopped all movement - hovering")
-    
     def update_navigation(self):
-        additional_yaw_rate = 0.0
+        position = self.info_sens.position
 
-        if self.target_yaw is not None:
-            additional_yaw_rate = self._handle_rotation() 
-        
-        if self.current_path is not None:
-            self._follow_path(additional_yaw_rate=additional_yaw_rate)
-        elif self.target_yaw is not None:
-            # ИСПРАВЛЕНО: Добавить контроль высоты при поворотах
-            current_pos = self.loc_pos_sensor.get_position()
-            height_error = self.path_height - current_pos.z
-            vz = max(-DroneLimits.SAFE_VERTICAL_SPEED, min(DroneLimits.SAFE_VERTICAL_SPEED, height_error * 2.0))
-            self.velocity_sp.publish_setpoint(0, 0, vz, additional_yaw_rate)
-        else:
-            self.velocity_sp.hover()
+        yaw_rate = 0
+        if self.target_yaw or self.hold_yaw:
+            yaw_rate = self._calculate_yaw()
 
-    def _handle_rotation(self) -> float:
-        if self.rotation_system == 'ned':
-            current_yaw = self.imu_sensor.get_yaw_NED()
+        if abs(position.z - self.height) < self.HEIGHT_ERROR_DIST:
+            vz = self.max_vertical_speed * ((self.height - position.z) / self.HEIGHT_ERROR_DIST)
         else:
-            current_yaw = self.imu_sensor.get_yaw_ENU()
-        
-        current_pos = self.loc_pos_sensor.get_position()
-        height_error = abs(self.path_height - current_pos.z)
-        if height_error > 0.3:
-            self.logger.warning(f"Height deviation during rotation: {current_pos.z:.1f}m (target: {self.path_height:.1f}m)")
-        
-        yaw_error = self.target_yaw - current_yaw
-        
-        # Normalize to [-180, 180]
-        while yaw_error > 180:
-            yaw_error -= 360
-        while yaw_error < -180:
-            yaw_error += 360
-        
-        direction = "RIGHT" if yaw_error < 0 else "LEFT"
-        self.logger.warning(f"Rotating {direction}: current={current_yaw:.1f}°, target={self.target_yaw:.1f}°, error={yaw_error:.1f}°")
-        
-        # If close enough, stop rotating
-        if abs(yaw_error) < 2.0:  # Within 2 degrees
+            vz = self.max_vertical_speed * math.copysign(1, (self.height - position.z))
+
+        if not self.path:
+            self.velocity_sp.publish_setpoint(0, 0, vz, yaw_rate)
+            return
+
+        point = Point(position.x, position.y)
+
+        near_dist = self.path.project(point)
+        path_length = self.path.length
+        next_progress = near_dist + self.max_horizontal_speed
+        if next_progress >= path_length:
+            next_progress = path_length
+        self.progress = near_dist / path_length
+
+        next_point = self.path.interpolate(distance=(next_progress))
+
+        dx, dy = next_point.x - point.x, next_point.y - point.y
+        distance = math.sqrt(dx**2 + dy**2)
+
+        vx = (dx / distance) * self.max_horizontal_speed
+        vy = (dy / distance) * self.max_horizontal_speed
+
+        self.velocity_sp.publish_setpoint(vx, vy, vz, yaw_rate)
+
+    def abs_rotate_to(self, target_deg: float, system: str = 'NED'):
+        self.target_yaw = (target_deg + 180) % 360 - 180
+        self.hold_yaw = self.target_yaw
+        self.yaw_system = system
+
+    def rotate_to(self, degree: float, system: str = 'NED'):
+        yaw = self.info_sens.get_yaw(system=system.lower())
+        self.target_yaw = (yaw + degree + 180) % 360 - 180
+        self.hold_yaw = self.target_yaw
+        self.yaw_system = system
+
+    def _calculate_yaw(self):
+        yaw = (self.info_sens.get_yaw(system=self.yaw_system.lower()) + 180) % 360 - 180
+        self.logger.info(f"Rotating: current={yaw:.1f}°, target={self.hold_yaw:.1f}°")
+
+        k = 1
+        if yaw + self.SLOW_DOWN_YAW_ANGLE > self.hold_yaw > yaw - self.SLOW_DOWN_YAW_ANGLE:
+            k = max(0.6, abs(self.hold_yaw - yaw) / self.SLOW_DOWN_YAW_ANGLE)
+
+        if yaw + self.YAW_ERROR_DEG > self.hold_yaw > yaw - self.YAW_ERROR_DEG:
             self.target_yaw = None
-            self.rotated = True  # Mark rotation as complete
-            self.logger.info(f"Rotation complete: reached {current_yaw:.1f}°")
-            return 0.0
-        
-        # Calculate rotation rate based on error (P-controller)
-        max_yaw_rate_deg = math.degrees(DroneLimits.SAFE_YAW_RATE)
-        yaw_rate_deg = max(-max_yaw_rate_deg, min(max_yaw_rate_deg, yaw_error * 2.0))
-        
-        return math.radians(yaw_rate_deg)
-        
-    def _follow_path(self, additional_yaw_rate: float = 0.0):
-        if self.current_path is None or self.current_path.is_empty:
-            return
-        
-        # Get current position
-        current_pos = self.loc_pos_sensor.get_position()
-        current_point = Point(current_pos.x, current_pos.y)
-        
-        # Find closest point on path
-        closest_point = self.current_path.interpolate(self.current_path.project(current_point))
-        
-        # Calculate progress along path
-        self.path_progress = self.current_path.project(current_point)
-        path_length = self.current_path.length
-        
-        # Check if reached end of path
-        if self.path_progress >= path_length - 0.5:  # Within 0.5m of end
-            # Hover at end point
-            end_point = Point(self.current_path.coords[-1])
-            dx = end_point.x - current_pos.x
-            dy = end_point.y - current_pos.y
-            dz = self.path_height - current_pos.z
-            
-            # Use position control for precise end positioning
-            if abs(dx) < 0.2 and abs(dy) < 0.2 and abs(dz) < 0.2:
-                self.velocity_sp.publish_setpoint(0, 0, 0, additional_yaw_rate)
-                self.logger.debug("Reached end of path - hovering")
-            else:
-                # Move slowly to exact end position
-                vx = max(-1.0, min(1.0, dx * 2.0))
-                vy = max(-1.0, min(1.0, dy * 2.0))
-                vz = max(-1.0, min(1.0, dz * 2.0))
-                self.velocity_sp.publish_setpoint(vx, vy, vz, additional_yaw_rate)
-            return
-        
-        # Calculate look-ahead point
-        look_ahead_distance = 2.0  # meters
-        target_progress = min(path_length, self.path_progress + look_ahead_distance)
-        target_point = self.current_path.interpolate(target_progress)
-        
-        # Calculate velocity vector towards look-ahead point
-        dx = target_point.x - current_pos.x
-        dy = target_point.y - current_pos.y
-        dz = self.path_height - current_pos.z
-        
-        # Normalize and scale by speed
-        horizontal_dist = math.sqrt(dx**2 + dy**2)
-        if horizontal_dist > 0.1:
-            max_speed = DroneLimits.SAFE_HORIZONTAL_SPEED * self.path_speed
-            vx = (dx / horizontal_dist) * max_speed
-            vy = (dy / horizontal_dist) * max_speed
-        else:
-            vx = 0
-            vy = 0
-        
-        # Height control
-        vz = max(-DroneLimits.SAFE_VERTICAL_SPEED, 
-                 min(DroneLimits.SAFE_VERTICAL_SPEED, dz * 2.0))
-        
-        # Apply velocities
-        self.velocity_sp.publish_setpoint(vx, vy, vz, additional_yaw_rate)
-    
-    def is_stable(self, threshold: float = 5.0) -> bool:
-        pitch = abs(self.imu_sensor.get_pitch())
-        roll = abs(self.imu_sensor.get_roll())
-        return pitch < threshold and roll < threshold
-    
-    def is_at_path_end(self, tolerance: float = 0.5) -> bool:
-        if self.current_path is None or self.current_path.is_empty:
-            return True
-        
-        current_pos = self.loc_pos_sensor.get_position()
-        end_point = Point(self.current_path.coords[-1])
-        distance_to_end = math.sqrt(
-            (end_point.x - current_pos.x)**2 + 
-            (end_point.y - current_pos.y)**2
-        )
-        
-        return distance_to_end < tolerance
-    
-    def get_path_progress_percent(self) -> float:
-        if self.current_path is None or self.current_path.length == 0:
-            return 100.0
-        
-        return min(100.0, (self.path_progress / self.current_path.length) * 100)
-    
+
+        if 0 <= self.hold_yaw < 360:
+            return -math.radians(((self.hold_yaw - yaw + 180) % 360) - 180) * k
+        return -math.radians(self.hold_yaw - yaw) * k
+
     def build_path_to_point(self, position: tuple[float, float]) -> LineString:
-        current_pos = self.loc_pos_sensor.get_position()
+        current_pos = self.info_sens.position
         return LineString([(current_pos.x, current_pos.y), (position[0], position[1])])
-    
-    def build_path_from_point_to_point(self, start_point: tuple[float, float], 
-                                      end_point: tuple[float, float]) -> LineString:
+
+    def build_path_from_point_to_point(
+            self, start_point: tuple[float, float], end_point: tuple[float, float]) -> LineString:
         return LineString([(start_point[0], start_point[1]), (end_point[0], end_point[1])])
-    
