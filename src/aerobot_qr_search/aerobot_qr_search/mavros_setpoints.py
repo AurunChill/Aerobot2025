@@ -67,7 +67,7 @@ class MavrosSetpoint(ABC):
         return header
 
     @abstractmethod
-    def publish_setpoint(self, **kwargs):
+    def publish(self, **kwargs):
         """Publish a setpoint message.
 
         Subclasses must accept keyword arguments for their specific message
@@ -95,7 +95,7 @@ class PositionSetpoint(MavrosSetpoint):
         self.msg_type = PoseStamped
         super().__init__(drone_name, node)
 
-    def publish_setpoint(self, x: float = 0.0, y: float = 0.0, z: float = 2.0,
+    def publish(self, x: float = 0.0, y: float = 0.0, z: float = 2.0,
                          yaw: float = 0.0):
         """Publish a PoseStamped position setpoint.
 
@@ -130,7 +130,7 @@ class VelocitySetpoint(MavrosSetpoint):
         self.msg_type = TwistStamped
         super().__init__(drone_name, node)
 
-    def publish_setpoint(self, vx: float = 0.0, vy: float = 0.0, vz: float = 0.0, yaw_rate: float = 0.0):
+    def publish(self, vx: float = 0.0, vy: float = 0.0, vz: float = 0.0, yaw_rate: float = 0.0):
         """Publish a TwistStamped velocity setpoint."""
         msg = TwistStamped()
         msg.header = self._create_header()

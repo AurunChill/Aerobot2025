@@ -11,14 +11,14 @@ from aerobot_qr_search.visualizer import Visualizer
 
 
 class AerobotQrSearch(Node):
-    def __init__(self, drone_name: str = 'uav1', debug: bool = False):
+    def __init__(self, drone_name: str = 'uav1', debug: bool = True):
         super().__init__('aerobot_qr_search')
-        # self.visualizer = Visualizer()
-        # self.visualizer.start()
+        self.visualizer = Visualizer()
+        self.visualizer.start()
         drone = Drone(
             drone_name=drone_name, 
             node=self,
-            # visualizer=self.visualizer
+            visualizer=self.visualizer
         )
         mission = DebugMission(drone=drone) if debug else QrMiss(drone=drone)
         Timer(5.0, mission.start).start()

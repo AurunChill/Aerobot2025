@@ -76,7 +76,6 @@ class InfoSensor(MavrosSensor):
     def __init__(self, drone_name: str, node: Node) -> None:
         """Initialize local position subscriber."""
         super().__init__(drone_name=drone_name, node=node)
-
     
     @property
     def position(self) -> Vector3:
@@ -116,8 +115,6 @@ class InfoSensor(MavrosSensor):
         
         t0, t1 = +2.0 * (w * z + x * y), +1.0 - 2.0 * (y * y + z * z)
         yaw_deg = (math.degrees(math.atan2(t0, t1)) + 360) % 360
-
-        print(f"Yaw: {yaw_deg}")
 
         return (90.0 - yaw_deg) % 360.0 if system.lower() == 'ned' else yaw_deg
 

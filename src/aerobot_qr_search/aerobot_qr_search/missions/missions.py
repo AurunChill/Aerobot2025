@@ -93,7 +93,7 @@ class Mission(ABC):
         
         # Send initial setpoints to establish stream
         for _ in range(10):
-            self.drone.position_sp.publish_setpoint(0, 0, 2, 0)
+            self.drone.position_sp.publish(0, 0, 1, 0)
             time.sleep(0.1)
         
         # Set OFFBOARD mode

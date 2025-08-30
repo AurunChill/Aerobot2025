@@ -22,7 +22,8 @@ class States(Enum):
     SEARCH = 'search'
     GAP_MOVE = 'gap_move'
     GAP_SCAN = 'gap_scan'
-    GAP_THROUGH = 'gap_through'
+    GAP_THROUGH_CENTER = 'gap_through_center'
+    GAP_THROUGH_BEHIND = 'gap_through_behind'
     FIND_LAND = 'find_land'
     ALIGN_TO_LAND = 'align_land'
     LANDING = 'landing'
@@ -34,10 +35,10 @@ class QrMiss(Mission):
     FLIGHT_HEIGHT = 2
 
     SCAN_DISTANCE_FROM_WALL = 1.25
-    SCAN_STEP = 0.7
+    SCAN_STEP = 0.8
 
     GAP_INTERSECT_RADIUS = 1.75
-    GAP_APPROACH_DIST = 2
+    GAP_APPROACH_DIST = 1.75
 
     PLANNER_WALL_OFFSET = 2.5
 
@@ -128,8 +129,10 @@ class QrMiss(Mission):
                 self._process_gap_move()
             case States.GAP_SCAN:
                 self._process_gap_scan()
-            case States.GAP_THROUGH:
-                self._process_gap_through()
+            case States.GAP_THROUGH_CENTER:
+                self._process_gap_through_center()
+            case States.GAP_THROUGH_BEHIND:
+                self._process_gap_through_behind()
             case States.FIND_LAND:
                 self._process_find_land()
             case States.ALIGN_TO_LAND:
@@ -247,7 +250,7 @@ class QrMiss(Mission):
         """
         if self.drone.target_yaw is not None:
             current_yaw = self.drone.info_sens.get_yaw()
-            self.logger.warning(f"Rotating: current={current_yaw:.1f}°, target={self.drone.target_yaw:.1f}°")
+            current_yaw = (current_yaw + 180) % 360 - 180
 
         if self.drone.at_end and self.drone.rotated:
             self.logger.info(f"Arrived at gap #{self.gap_idx}. Starting QR scan.")
@@ -268,46 +271,33 @@ class QrMiss(Mission):
         if qr_data_at_gap == self.qr_bottom_value:
             self.logger.warning(f"Correct QR found for gap #{self.gap_idx}. Engaging reactive flight mode.")
 
-            cur_pos = self.drone.info_sens.position
-            cur_yaw = self.drone.info_sens.get_yaw()
-            self.scan_position = cur_pos
-            self.scan_yaw = cur_yaw
+            gap = self.room_gaps[self.gap_idx]
+            position = self.drone.info_sens.position
 
             _, _, gaps, _, _ = self.drone.lidar.get_room_data()
-            gl_gaps = []
-            for gap in gaps:
-                global_gap = GlobalLocal.gap_to_global(
-                    gap, self.scan_position.x, self.scan_position.y, self.scan_yaw
-                )
-                gl_gaps.append(global_gap)
+            for g in gaps:
+                gg = GlobalLocal.gap_to_global(g, position.x, position.y, self.drone.info_sens.get_yaw())
+                if gg.in_range(other=gap, radius=0.5):
+                    gap = gg
+                    self.logger.info(f"Gap #{self.gap_idx} updated from {self.room_gaps[self.gap_idx].center} to {gap.center}")
+                    break
+            self.drone.path = Point(gap.center[0], gap.center[1])
 
-            target_gap = None
-            min_angle_diff = float('inf')
-            for gap in gl_gaps:
-                gap_center_x, gap_center_y = gap.center
-                dx = gap_center_x - cur_pos.x
-                dy = gap_center_y - cur_pos.y
-                angle_to_gap = math.degrees(math.atan2(dy, dx))
-                angle_to_gap = (angle_to_gap + 360) % 360
-                angle_diff = abs(cur_yaw - angle_to_gap)
-                if angle_diff > 180:
-                    angle_diff = 360 - angle_diff
-                if angle_diff < 45 and angle_diff < min_angle_diff:
-                    min_angle_diff = angle_diff
-                    target_gap = gap
-
-            point1, point2 = target_gap.find_approach_points(self.GAP_APPROACH_DIST)
-            pt1 = self.drone.build_path_from_point_to_point(point1, target_gap.center)
-            pt2 = self.drone.build_path_from_point_to_point(target_gap.center, point2)
-            res_path = Utils.combine_paths(pt1, pt2)
-            res_path = Utils.define_begin_by_drone(self.drone, res_path)
-            self.drone.path = res_path
-            self.state = States.GAP_THROUGH
+            self.state = States.GAP_THROUGH_CENTER
         else:
             self.logger.warning(f"Incorrect QR at gap #{self.gap_idx}: found '{qr_data_at_gap}', expected '{self.qr_bottom_value}'. Moving on.")
             self._move_to_next_gap()
+    
+    def _process_gap_through_center(self):
+        """Navigate through a detected gap using reactive control."""
+        if self.drone.at_end:
+            gap = self.room_gaps[self.gap_idx]
+            point1, point2 = gap.find_approach_points(self.GAP_APPROACH_DIST)
+            _, farther_p = self._choose_approach_points(point1, point2)
+            self.drone.path = Point(farther_p[0], farther_p[1])
+            self.state = States.GAP_THROUGH_BEHIND
 
-    def _process_gap_through(self):
+    def _process_gap_through_behind(self):
         """Handle navigation through a detected gap.
 
         - Confirm successful traversal.
@@ -316,8 +306,7 @@ class QrMiss(Mission):
           depending on the number of collected QR codes.
         """
         if self.drone.at_end:
-            self.logger.info("Successfully passed through the gap using reactive control.")
-
+            self.logger.info("Successfully passed behind the gap using reactive control.")
             if self.gap_idx is not None and self.gap_idx < len(self.room_gaps):
                 self.entry_gap = self.room_gaps[self.gap_idx]
 
@@ -473,7 +462,9 @@ class QrMiss(Mission):
         Args:
             scaned_polygon (Polygon): Room outline detected in local coordinates.
         """
-        global_polygon = rotate(scaned_polygon, self.scan_yaw, origin=(0, 0), use_radians=False)
+        rotation_angle = self.scan_yaw if self.drone.yaw_system.lower() == 'enu' else 90.0 - self.scan_yaw
+        
+        global_polygon = rotate(scaned_polygon, rotation_angle, origin=(0, 0), use_radians=False)
         global_polygon = translate(global_polygon, xoff=self.scan_position.x, yoff=self.scan_position.y)
 
         if self.cur_poly:
@@ -547,8 +538,8 @@ class QrMiss(Mission):
         Returns:
             LineString: Cleaned, global path for drone navigation.
         """
-        global_path = GlobalLocal.linestring_to_global(
-            line=scaned_path, yaw_enu_deg=self.scan_yaw,
+        global_path = GlobalLocal.path_to_global(
+            path=scaned_path, yaw_deg=self.scan_yaw,
             origin_x=self.scan_position.x, origin_y=self.scan_position.y
         )
         if not self.room_path:
@@ -560,7 +551,7 @@ class QrMiss(Mission):
         global_path = Utils.combine_paths(
             self.drone.build_path_to_point((gpx, gpy)), global_path
         )
-
+        
         if not self.room_path:
             return global_path
         return self._truncate_path(global_path)
@@ -626,10 +617,10 @@ class QrMiss(Mission):
         yaw = self.drone.info_sens.get_yaw()
 
         qr_off_x, qr_off_y = local_offset
-        qr_global_x, qr_global_y = GlobalLocal.local_to_global_offset(
+        qr_global_x, qr_global_y = GlobalLocal.to_global_offset(
             local_forward=qr_off_x,
             local_right=qr_off_y,
-            yaw_enu_deg=yaw
+            yaw_deg=yaw
         )
         qr_global_x += pos.x
         qr_global_y += pos.y
@@ -769,7 +760,8 @@ class QrMiss(Mission):
         )
 
         if self.drone.visualizer:
-            self.drone.visualizer.add_path(path=list(res_path.coords))
+            vis_pp = GlobalLocal.path_to_local(res_path, self.scan_position.x, self.scan_position.y, self.scan_yaw)
+            self.drone.visualizer.add_path(path=list(vis_pp.coords))
 
         return res_path
 
@@ -798,8 +790,9 @@ class QrMiss(Mission):
 
         # Send path to visualizer
         if self.drone.visualizer and safe_path:
+            vis_pp = GlobalLocal.path_to_local(safe_path, self.scan_position.x, self.scan_position.y, self.scan_yaw)
             self.drone.visualizer.add_path(
-                list(safe_path.coords),
+                list(vis_pp.coords),
                 title=f"Path to gap {gap_index}",
                 color='red'
             )
@@ -850,22 +843,27 @@ class QrMiss(Mission):
         Returns:
             float: Relative rotation in degrees.
         """
-        doorway_angle = math.atan2(
+        doorway_angle_enu = math.degrees(math.atan2(
             farther_point[1] - target_point[1],
             farther_point[0] - target_point[0]
-        )
-        doorway_angle_deg = (math.degrees(doorway_angle) + 360) % 360
-
-        drone_angle_deg = self.drone.imu_sensor.get_yaw_ENU()
-        relative_angle = doorway_angle_deg - drone_angle_deg
-
+        ))
+        
+        if self.drone.yaw_system and self.drone.yaw_system.lower() == 'enu':
+            doorway_angle = (doorway_angle_enu + 360) % 360
+            drone_angle = self.drone.info_sens.get_yaw(system='enu')
+        else:
+            doorway_angle = (90.0 - doorway_angle_enu + 360) % 360
+            drone_angle = self.drone.info_sens.get_yaw()
+        
+        relative_angle = doorway_angle - drone_angle
+        
         if relative_angle > 180:
             relative_angle -= 360
         elif relative_angle < -180:
             relative_angle += 360
-
-        self.logger.info(f"Calculated rotation: from {drone_angle_deg:.1f}° to {doorway_angle_deg:.1f}°. Relative turn: {relative_angle:.1f}°")
-
+        
+        self.logger.info(f"Calculated rotation: from {drone_angle:.1f}° to {doorway_angle:.1f}°. Relative turn: {relative_angle:.1f}°")
+        
         return relative_angle
 
     def _check_landing_qr(self):
@@ -899,7 +897,6 @@ class QrMiss(Mission):
                 if qr_data == target_code:
                     self.logger.info(f"Target landing QR '{target_code}' FOUND!")
                     self.landing_qr_found = True
-                    self.drone.stop_movement()  # Останавливаем текущий поиск
 
                     if offset and (abs(offset[0]) > 0.1 or abs(offset[1]) > 0.1):
                         self._move_to_qr_center(offset)
@@ -933,10 +930,10 @@ class QrMiss(Mission):
             pos = self.drone.info_sens.position
             yaw = self.drone.info_sens.get_yaw()
 
-            global_offset_x, global_offset_y = GlobalLocal.local_to_global_offset(
+            global_offset_x, global_offset_y = GlobalLocal.to_global_offset(
                 local_forward=offset[0],
                 local_right=offset[1],
-                yaw_enu_deg=yaw
+                yaw_deg=yaw
             )
 
             target_x = pos.x + global_offset_x
@@ -946,8 +943,7 @@ class QrMiss(Mission):
                         f"target=({target_x:.2f}, {target_y:.2f}), "
                         f"offset=({global_offset_x:.2f}, {global_offset_y:.2f})")
 
-            align_path = self.drone.build_path_to_point((target_x, target_y))
-            self.drone.path = align_path
+            self.drone.path = Point(target_x, target_y)
         except Exception as e:
             self.logger.error(f"Error creating alignment path: {e}")
             self.drone.height = 0.0
@@ -990,7 +986,7 @@ class Utils:
         Returns:
             LineString: Correctly oriented path.
         """
-        current_pos = drone.info_sens.get_position()
+        current_pos = drone.info_sens.position
         start_point = path.coords[0]
         end_point = path.coords[-1]
 
