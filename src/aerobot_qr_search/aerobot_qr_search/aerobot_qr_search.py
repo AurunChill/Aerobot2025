@@ -5,7 +5,7 @@ from rclpy.node import Node
 import cv2
 
 from aerobot_qr_search.drone import Drone
-from aerobot_qr_search.missions.qr_miss import QrMiss
+from aerobot_qr_search.missions.race_mission import RaceMission
 from aerobot_qr_search.missions.debug_mission import DebugMission
 from aerobot_qr_search.visualizer import Visualizer
 
@@ -16,11 +16,11 @@ class AerobotQrSearch(Node):
         self.visualizer = Visualizer()
         self.visualizer.start()
         drone = Drone(
-            drone_name=drone_name, 
+            drone_name=drone_name,
             node=self,
             visualizer=self.visualizer
         )
-        mission = DebugMission(drone=drone) if debug else QrMiss(drone=drone)
+        mission = DebugMission(drone=drone) if debug else RaceMission(drone)
         Timer(5.0, mission.start).start()
 
 
