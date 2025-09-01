@@ -1,13 +1,16 @@
 
 import cv2
 import numpy as np
-import matplotlib.pyplot as plt
 
 from shapely.geometry import LineString, Point
 
 from aerobot_qr_search.drone import Drone
 from aerobot_qr_search.missions.missions import Mission
 from aerobot_qr_search.global_local import GlobalLocal
+
+
+CAM_ANGLE = np.radians(69)
+IMG_SIZE = 1280, 720
 
 
 class RaceMission(Mission):
@@ -22,7 +25,7 @@ class RaceMission(Mission):
         self.drone.safe_speed = True
 
     def on_mission_end(self):
-        self.logger.info("||\n" * 10)
+        pass
 
     def on_setpoint_callback(self):
         self.drone.update_navigation()
@@ -36,11 +39,10 @@ class RaceMission(Mission):
         if not points.shape[0]:
             return
 
-        drone_pos = self.drone.info_sens.position.x, self.drone.info_sens.position.y
+        drone_pos = self.drone.info_sens.position.x, self.drone.info_sens.position.y, self.drone.info_sens.position.z
         goal = _convert_pix_offset_to_position(
-            points[0],
-            camera_down_img.shape,
-            drone_pos
+            drone_pos,
+            points[0]
         )
         path = _make_path_to_point(drone_pos, goal)
         angle = _get_angle_between_points(drone_pos, goal)
@@ -65,16 +67,19 @@ def _make_path_to_point(start: tuple[float, float], end: tuple[float, float]) ->
     ])
 
 def _convert_pix_offset_to_position(
-    image_point: tuple[int, int],
-    img_size: tuple[int, int],
-    drone_position: tuple[float, float]
-) -> tuple[float, float]:
-    # ToDo
-    return (drone_position[0] + 1, drone_position[1] + 1)
+    drone_position: tuple[float, float, float],
+    coords_on_img: tuple[int, int],
+) -> tuple[float, float, float]:
+    drone_on_img = IMG_SIZE[0] / 2, IMG_SIZE[1] / 2
+    dx, dy = coords_on_img[0] - drone_on_img[0], coords_on_img[1] - drone_on_img[1]
+    real_dx = 2*drone_position[2]*np.tan(CAM_ANGLE[0]/2)/IMG_SIZE[0]*dx
+    real_dy = 2*drone_position[2]*np.tan(CAM_ANGLE[1]/2)/IMG_SIZE[1]*dy
+    new_drone_position = drone_position[0] + real_dx, drone_position[1] + real_dy, drone_position[2]
+    return new_drone_position
 
 def _get_angle_between_points(
-        point1: tuple[float, float],
-        point2: tuple[float, float]
+    point1: tuple[float, float],
+    point2: tuple[float, float]
 ) -> float:
     # ToDo
-    return 45.
+    return 45
