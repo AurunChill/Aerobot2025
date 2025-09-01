@@ -42,6 +42,8 @@ class Gap:
     y2: float
     start_idx: int
     end_idx: int
+    checked: bool = False
+    dist_to_drone: float = 0.0 
 
     @property
     def width(self) -> float:
