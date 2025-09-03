@@ -34,13 +34,15 @@ class QrMiss(Mission):
 
     FLIGHT_HEIGHT = 2
 
-    SCAN_DISTANCE_FROM_WALL = 1.25
-    SCAN_STEP = 0.8
+    SCAN_DISTANCE_FROM_WALL = 1.1
+    SCAN_STEP = 0.75
 
     GAP_INTERSECT_RADIUS = 1.75
-    GAP_APPROACH_DIST = 1.75
+    GAP_APPROACH_DIST = 2
 
     PLANNER_WALL_OFFSET = 2.5
+
+    CAMERA_QR_FRAME_WIDTH_FILTER = 0.066
 
     def __init__(self, drone: Drone):
         """Initialize the Qr mission with a given drone instance."""
@@ -67,6 +69,7 @@ class QrMiss(Mission):
         # QR data
         self.qr_path: list[str] = []
         self.qr_bottom_value = None
+        self.qr_rejected: list[str] = []
         self.landing_qr_found = False
 
         # Landing
@@ -95,6 +98,7 @@ class QrMiss(Mission):
         self.drone.safe_speed = True
         self.drone.height = self.FLIGHT_HEIGHT
         self.drone.camera.enhance_search = True
+        self.drone.camera.multidetect = True
         self.drone.camera_down.enhance_search = True
         self.drone.camera_down.multidetect = True
 
@@ -195,9 +199,14 @@ class QrMiss(Mission):
             if self.qr_bottom_value is not None and is_new_gaps:
                 self.logger.info("New gaps found during rescan. Moving to the next gap.")
                 # The gap_idx should be pointing to the new gap
-                self._add_gap_path(gap_index=self.gap_idx)
-                self.state = States.GAP_MOVE
-                return
+                unchecked_gaps = [(i, gap) for i, gap in enumerate(self.room_gaps) if not gap.checked]
+                if unchecked_gaps:
+                    unchecked_gaps.sort(key=lambda x: x[1].dist_to_drone)
+                    self.gap_idx = unchecked_gaps[0][0]
+                    self.logger.info(f"New gaps found during rescan. Moving to nearest unchecked gap #{self.gap_idx}.")
+                    self._add_gap_path(gap_index=self.gap_idx)
+                    self.state = States.GAP_MOVE
+                    return
 
             # Priority 2: A floor QR is found, but NO new gaps AND NO new path -> Dead end
             if self.qr_bottom_value is not None and not is_new_gaps and res_path.is_empty:
@@ -213,9 +222,9 @@ class QrMiss(Mission):
                 self.drone.path = res_path
                 self.state = States.SEARCH
             else:
-                # This case happens if no new path was found, but we don't meet the dead-end criteria
-                # (e.g., no QR code has been found yet). We just wait for the next state transition.
-                self.logger.info("Rescan did not find a new path segment. Waiting for next action.")
+                self.logger.info("No new path and no QR code found. Retrying scan.")
+                self._clear_room_data()
+                self.state = States.SCAN
 
     def _process_rescan(self):
         """Perform re-scan when at the end of the path."""
@@ -233,14 +242,33 @@ class QrMiss(Mission):
             qr_value = self.drone.camera_down.last_qr_data[0]
             if qr_value and qr_value != self.qr_bottom_value:
                 qr_data = self.drone.camera_down.get_qr_with_offset()
+                if qr_data is None:
+                    return
                 if self._validate_floor_qr(qr_data):
                     self.qr_bottom_value = qr_value
                     self.qr_path.append(qr_value)
-                    self.gap_idx = 0
+
+                    position = self.drone.info_sens.position
+
+                    for gap in self.room_gaps:
+                        gx, gy = gap.center
+                        gap.dist_to_drone = math.hypot(gx - position.x, gy - position.y)
+
+                    self.room_gaps.sort(key=lambda g: (g.checked, g.dist_to_drone))
+
+                    self.gap_idx = None
+                    for idx, g in enumerate(self.room_gaps):
+                        if not g.checked:
+                            self.gap_idx = idx
+                            break
+                    if self.gap_idx is None:
+                        self.gap_idx = 0
+
                     self._add_gap_path(gap_index=self.gap_idx)
                     self.state = States.GAP_MOVE
         elif self.drone.at_end:
             self.state = States.SCAN
+
 
     def _process_gap_move(self):
         """Navigate towards the current gap for further scanning.
@@ -267,11 +295,11 @@ class QrMiss(Mission):
 
         if qr_data_at_gap is None:
             return
-
+        
+        gap = self.room_gaps[self.gap_idx]
         if qr_data_at_gap == self.qr_bottom_value:
             self.logger.warning(f"Correct QR found for gap #{self.gap_idx}. Engaging reactive flight mode.")
-
-            gap = self.room_gaps[self.gap_idx]
+            gap.checked = True
             position = self.drone.info_sens.position
 
             _, _, gaps, _, _ = self.drone.lidar.get_room_data()
@@ -285,6 +313,7 @@ class QrMiss(Mission):
 
             self.state = States.GAP_THROUGH_CENTER
         else:
+            gap.checked = True
             self.logger.warning(f"Incorrect QR at gap #{self.gap_idx}: found '{qr_data_at_gap}', expected '{self.qr_bottom_value}'. Moving on.")
             self._move_to_next_gap()
     
@@ -385,7 +414,7 @@ class QrMiss(Mission):
 
                     is_centered = self.drone.camera_down.is_qr_centered(
                         target_data=target_code,
-                        threshold_percent=5.0  # Более строгий порог
+                        threshold_percent=10.0 
                     )
 
                     if is_centered:
@@ -411,7 +440,6 @@ class QrMiss(Mission):
                     if time() - self.qr_lost_time > 2.0:
                         if self.last_qr_position is not None:
                             self.logger.info(f"Attempting recovery to last QR position: {self.last_qr_position}")
-                            # Всегда пытаемся восстановиться, даже если офсет был мал
                             recovery_offset = (self.last_qr_position[0] * 0.8, self.last_qr_position[1] * 0.8)
                             self._move_to_qr_center(recovery_offset)
                             self.qr_lost_time = None
@@ -492,6 +520,7 @@ class QrMiss(Mission):
             bool: True if new unique gaps were added, False otherwise.
         """
         gaps = []
+        position = self.drone.info_sens.position
         for gap in scaned_gaps:
             global_gap = GlobalLocal.gap_to_global(
                 gap, self.scan_position.x, self.scan_position.y, self.scan_yaw
@@ -504,6 +533,14 @@ class QrMiss(Mission):
                 self.logger.info(f"New gap detected: {str(gap)}")
                 self.room_gaps.append(gap)
                 new_gaps_found = True
+        
+        for gap in self.room_gaps:
+            gap.dist_to_drone = math.sqrt(
+                (gap.center[0] - position.x)**2 + (gap.center[1] - position.y)**2
+            )
+
+        self.room_gaps.sort(key=lambda g: (g.checked, g.dist_to_drone))
+
         return new_gaps_found
 
     def _is_new_gap(self, gap: Gap) -> bool:
@@ -576,13 +613,14 @@ class QrMiss(Mission):
         """Resets all stored data related to the current room."""
         self.room_path: LineString = None
         self.room_gaps: list[Gap] = []
-        self.gap_idx = 0
+        self.gap_idx = None
         self.cur_poly: Polygon = None
         self.prev_poly: Polygon = None
         self.combined_poly: Polygon = None
         self.room_gaps: list[Gap] = []
         self.cur_gap_safe_points: list[tuple[float, float]] = []
         self.qr_bottom_value = None
+        self.qr_rejected = []
 
     def _clear_landing_data(self):
         """Resets data used only for landing."""
@@ -608,13 +646,20 @@ class QrMiss(Mission):
         Returns:
             bool: True if QR is valid for this room, False otherwise.
         """
+        self.logger.warning(f"validate_floor_qr: qr_data={qr_data}")
         qr_value, local_offset = qr_data
 
-        if not local_offset:
-            return True
+        if qr_value in self.qr_rejected:
+            return False
+
+        if not qr_value or local_offset is None:
+            self.logger.warning("validate_floor_qr: invalid qr_data")
+            return False
 
         pos = self.drone.info_sens.position
         yaw = self.drone.info_sens.get_yaw()
+
+        self.logger.warning(f"validate_floor_qr: position={pos}, yaw={yaw}")
 
         qr_off_x, qr_off_y = local_offset
         qr_global_x, qr_global_y = GlobalLocal.to_global_offset(
@@ -625,24 +670,32 @@ class QrMiss(Mission):
         qr_global_x += pos.x
         qr_global_y += pos.y
 
+        self.logger.warning(f"validate_floor_qr: qr_global_x={qr_global_x}, qr_global_y={qr_global_y}")
+
         if not self.room_gaps:
-            self.logger.warning("No known gaps -> accepting QR as in-room")
+            self.logger.warning("validate_floor_qr: no gaps -> accepting QR as in-room")
             return True
+
+        self.logger.warning(f"validate_floor_qr: room_gaps={self.room_gaps}")
 
         qr_dist = math.hypot(qr_global_x - pos.x, qr_global_y - pos.y)
         nearest_gap, min_gap_dist = Utils.find_nearest_gap(self.room_gaps, (pos.x, pos.y))
 
         if nearest_gap is None:
-            self.logger.warning("No nearest gap found -> accepting QR as in-room")
+            self.logger.warning("validate_floor_qr: no nearest gap found -> accepting QR as in-room")
             return True
 
+        self.logger.warning(f"validate_floor_qr: nearest_gap={nearest_gap}, min_gap_dist={min_gap_dist}")
+
         if qr_dist < min_gap_dist:
-            self.logger.warning(f"QR {qr_value} accepted - closer than gap (QR dist: {qr_dist:.2f}, gap dist: {min_gap_dist:.2f})"),
+            self.logger.warning(f"validate_floor_qr: QR {qr_value} accepted - closer than gap (QR dist: {qr_dist:.2f}, gap dist: {min_gap_dist:.2f})"),
             return True
 
         v1 = (nearest_gap.x1, nearest_gap.y1)
         v2 = (nearest_gap.x2, nearest_gap.y2)
         origin = (pos.x, pos.y)
+
+        self.logger.warning(f"validate_floor_qr: v1={v1}, v2={v2}, origin={origin}")
 
         v1_len = Utils.dist(origin, v1)
         v2_len = Utils.dist(origin, v2)
@@ -654,26 +707,55 @@ class QrMiss(Mission):
 
             inside = Utils.point_in_triangle((qr_global_x, qr_global_y), origin, p1, p2)
             if inside:
-                self.logger.warning(f"QR {qr_value} is behind gap (inside detection triangle)")
+                self.logger.warning(f"validate_floor_qr: QR {qr_value} is behind gap (inside detection triangle)")
+                self.qr_rejected.append(qr_value)
                 return False
 
-        self.logger.warning(f"QR {qr_value} accepted - in room")
+        self.logger.warning(f"validate_floor_qr: QR {qr_value} accepted - in room")
         return True
 
     def _find_gap_qr(self) -> str:
-        """
-        Detects a QR code in the drone’s forward-facing camera feed.
-
-        Returns:
-            str | None: QR string if detected, None otherwise.
-        """
         cv_image = self.drone.camera.get_cv_image()
         if cv_image is None:
             return None
-        qr_data, _ = self.drone.camera.detect_qr(cv_image)
-        if not qr_data or qr_data == '':
+
+        camera_width = cv_image.shape[1]
+        min_qr_width = camera_width * self.CAMERA_QR_FRAME_WIDTH_FILTER
+
+        detections = self.drone.camera.get_all_qr_codes()
+        if not detections:
             return None
-        return qr_data
+
+        best_data = None
+        best_area = -1.0
+        for data, pts, _ in detections:
+            self.logger.warning(f'FOUND: {data}')
+            if pts is None:
+                continue
+            try:
+                if len(pts) == 0:
+                    continue
+            except Exception:
+                if getattr(pts, "size", 0) == 0:
+                    continue
+
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            w = max(xs) - min(xs)
+            h = max(ys) - min(ys)
+            
+            if w < min_qr_width:
+                self.logger.warning(f'REJECTED: QR code width {w} is less than minimum {min_qr_width}')
+                continue
+
+            area = abs(w * h)
+            self.logger.warning(f'AREA: {area}')
+            if area > best_area:
+                best_area = area
+                best_data = data
+                
+        return best_data
+
 
     def _define_short(self) -> tuple:
         """
@@ -703,14 +785,12 @@ class QrMiss(Mission):
             _, _, _, _, path = data
             _, _, _, _, min_path = results[min_idx]
 
-            # Сравниваем по количеству поворотов (меньше = лучше)
             path_turns = Utils.count_path_turns(path)
             min_turns = Utils.count_path_turns(min_path)
 
             if path_turns < min_turns:
                 min_idx = i
             elif path_turns == min_turns:
-                # Если одинаковое количество поворотов - выбираем короче
                 if path.length < min_path.length:
                     min_idx = i
 
@@ -718,21 +798,24 @@ class QrMiss(Mission):
 
     def _move_to_next_gap(self):
         """
-        Advances exploration to the next detected gap.
-
-        - If no more gaps, drone moves to end of path and rescans.
-        - Otherwise, sets path toward next gap and enters GAP_MOVE state.
+        Advances exploration to the next nearest unchecked gap.
         """
-        self.gap_idx += 1
-        if self.gap_idx >= len(self.room_gaps):
-            self.logger.error("No more gaps to check. Rescanning.")
+        unchecked_gaps = [(i, gap) for i, gap in enumerate(self.room_gaps) if not gap.checked]
+        
+        if not unchecked_gaps:
+            self.logger.error("No more unchecked gaps. Rescanning.")
             gx, gy = self.room_path.coords[-1]
             safe_path = self._get_planner_path((gx, gy))
             self.drone.path = safe_path
             self.state = States.RESCAN
-        else:
-            self._add_gap_path(gap_index=self.gap_idx)
-            self.state = States.GAP_MOVE
+            return
+        
+        unchecked_gaps.sort(key=lambda x: x[1].dist_to_drone)
+        self.gap_idx = unchecked_gaps[0][0]
+        
+        self.logger.info(f"Moving to nearest unchecked gap #{self.gap_idx} at distance {unchecked_gaps[0][1].dist_to_drone:.2f}m")
+        self._add_gap_path(gap_index=self.gap_idx)
+        self.state = States.GAP_MOVE
 
     def _get_planner_path(self, goal: tuple[float, float]) -> LineString:
         """
@@ -1016,6 +1099,9 @@ class Utils:
         Returns:
             LineString: Correctly oriented path.
         """
+        if path.is_empty or len(path.coords) < 2:
+            return path
+    
         start_point = path.coords[0]
         end_point = path.coords[-1]
         prev_end = old_path.coords[-1]
@@ -1135,7 +1221,7 @@ class Utils:
             len1 = math.sqrt(v1[0]**2 + v1[1]**2)
             len2 = math.sqrt(v2[0]**2 + v2[1]**2)
 
-            if len1 > 0.1 and len2 > 0.1:  # Игнорируем очень короткие сегменты
+            if len1 > 0.1 and len2 > 0.1: 
                 cos_angle = (v1[0]*v2[0] + v1[1]*v2[1]) / (len1 * len2)
                 cos_angle = max(-1, min(1, cos_angle))  # Clamp to [-1, 1]
 

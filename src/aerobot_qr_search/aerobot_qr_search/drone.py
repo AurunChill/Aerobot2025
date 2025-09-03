@@ -5,9 +5,9 @@ import math
 from rclpy.node import Node
 from shapely.geometry import LineString, Point
 
-from aerobot_qr_search.mavros_sensors import InfoSensor
+from aerobot_qr_search.mavros_sensors import InfoSensor, VelocitySensor
 from aerobot_qr_search.mavros_lidar import Lidar
-from aerobot_qr_search.mavros_cams import CameraQR, CameraQRDown, DepthCamera, DepthCloud
+from aerobot_qr_search.mavros_cams import CameraQR, CameraQRDown
 from aerobot_qr_search.mavros_services import ArmingClient, LandClient, SetModeClient
 from aerobot_qr_search.mavros_setpoints import PositionSetpoint, VelocitySetpoint
 from aerobot_qr_search.logger import CustomDroneLogger
@@ -24,8 +24,13 @@ class Drone:
     HEIGHT_ERROR_DIST = 1.0 
     YAW_ERROR_DEG = 5.0
     STABLE_ERROR_ANGLE = 5.0
+    NEAR_DIST_GAP_ERROR = 1.5 # m  
+    PROGRESS_GAP_ERROR = 0.25
+
 
     SWITCH_SETPOINT_TYPE_PROGRESS = 0.9
+    STRAIGHTNESS_THRESHOLD_ANGLE = 35.0
+    STRAIGHT_CONFIDENCE = 0.8
 
     def __init__(self, drone_name: str, node: Node, visualizer: Visualizer = None):
         self.drone_name = drone_name
@@ -42,7 +47,6 @@ class Drone:
         self.hold_yaw: float = None
         self.yaw_system: str = 'NED'
 
-        self._is_starting: bool = True
         self._end_point_dist: float = None
         
         self.init_sensors()
@@ -56,7 +60,7 @@ class Drone:
     @path.setter
     def path(self, path: LineString | Point | None):
         self._path = path
-        self._is_starting = True
+        self.progress = 0.0
 
         if isinstance(self._path, Point):
             position = self.info_sens.position
@@ -96,7 +100,7 @@ class Drone:
 
         dx, dy = end.x - point.x, end.y - point.y
         distance = math.sqrt(dx**2 + dy**2)
-        return (self.progress > 0.96 and distance < 0.5) or distance < 0.5
+        return self.progress > 0.9 and distance < 0.5
     
     @property
     def rotated(self) -> bool:
@@ -104,11 +108,10 @@ class Drone:
 
     def init_sensors(self):
         self.info_sens = InfoSensor(drone_name=self.drone_name, node=self.node)
+        self.velocity_sens = VelocitySensor(drone_name=self.drone_name, node=self.node)
         self.lidar = Lidar(drone_name=self.drone_name, node=self.node, visualizer=self.visualizer)
         self.camera = CameraQR(drone_name=self.drone_name, node=self.node, visualizer=self.visualizer)
         self.camera_down = CameraQRDown(drone_name=self.drone_name, node=self.node, visualizer=self.visualizer)
-        self.depth_camera = DepthCamera(drone_name=self.drone_name, node=self.node, visualizer=self.visualizer)
-        self.depth_cloud = DepthCloud(drone_name=self.drone_name, node=self.node)
 
     def init_services(self):
         self.arming_client = ArmingClient(drone_name=self.drone_name, node=self.node)
@@ -126,8 +129,10 @@ class Drone:
             dx, dy = self.path.x - position.x, self.path.y - position.y
             dist = math.sqrt(dx**2 + dy**2)
             self.progress = (self._end_point_dist - dist) / self._end_point_dist
-            yaw = self.hold_yaw if self.hold_yaw else 0
-            self.position_sp.publish(self.path.x, self.path.y, self.height, yaw)
+            yaw = 0
+            if self.hold_yaw:
+                yaw = (90.0 - self.hold_yaw) % 360.0 if self.yaw_system.lower() == 'ned' else self.hold_yaw
+            self.position_sp.publish(self.path.x, self.path.y, self.height, math.radians(yaw))
             return
 
         yaw_rate = self._calculate_yaw() if self.target_yaw or self.hold_yaw else 0
@@ -143,32 +148,50 @@ class Drone:
             self.velocity_sp.publish(0, 0, vz, yaw_rate)
             return
         
+        path_length = self.path.length
+
+        if path_length < 1e-6:
+            self.velocity_sp.publish(vx=0, vy=0, vz=vz, yaw_rate=yaw_rate)
+            return
+        
         point = Point(position.x, position.y)
         
-        near_dist = self.path.project(point)
-        path_length = self.path.length
-        next_progress = near_dist + self.max_horizontal_speed
-        next_progress = path_length if next_progress > path_length else next_progress
-        prev_progress, progress = self.progress, near_dist / path_length
-        self.progress = 1 if abs(progress - prev_progress) > 0.1 and not self._is_starting else progress
+        current_target_dist = self.progress * path_length
+        target_point = self.path.interpolate(distance=current_target_dist)
 
-        if self._is_starting and 0.2 < self.progress < 0.3:
-            self._is_starting = False
+        dx_to_target, dy_to_target = target_point.x - point.x, target_point.y - point.y
+        distance_to_target = math.sqrt(dx_to_target**2 + dy_to_target**2)
 
-        if self.progress >= self.SWITCH_SETPOINT_TYPE_PROGRESS:
+        look_ahead_buffer = 3.0
+        slowdown_dist = 1.0
+        speed_factor = max(0.05, min(1.0, (look_ahead_buffer - distance_to_target) / (look_ahead_buffer - slowdown_dist)))
+        
+        dt = 0.05
+        distance_step = self.max_horizontal_speed * speed_factor * dt
+
+        next_target_dist = current_target_dist + distance_step
+        self.progress = min(next_target_dist / path_length, 1.0)
+        
+        next_point = self.path.interpolate(distance=next_target_dist)
+
+        dx, dy = next_point.x - point.x, next_point.y - point.y
+        distance_to_next_point = math.sqrt(dx**2 + dy**2)
+        
+        if distance_to_next_point > 0.1:
+            vx = (dx / distance_to_next_point) * self.max_horizontal_speed
+            vy = (dy / distance_to_next_point) * self.max_horizontal_speed
+        else:
+            vx, vy = 0.0, 0.0
+
+        straightness = self.path_straightness_factor(path=self.path, angle_threshold=self.STRAIGHTNESS_THRESHOLD_ANGLE)
+        if straightness > self.STRAIGHT_CONFIDENCE or self.progress > self.SWITCH_SETPOINT_TYPE_PROGRESS:
             yaw = 0
             if self.hold_yaw:
                 yaw = (90.0 - self.hold_yaw) % 360.0 if self.yaw_system.lower() == 'ned' else self.hold_yaw
             x, y, z = self.path.coords[-1][0], self.path.coords[-1][1], self.height
             self.position_sp.publish(x=x, y=y, z=z, yaw=math.radians(yaw))
             return
-        
-        next_point = self.path.interpolate(distance=(next_progress))
-        dx, dy = next_point.x - point.x, next_point.y - point.y
-        distance = math.sqrt(dx**2 + dy**2)
-        vx = (dx / distance) * self.max_horizontal_speed
-        vy = (dy / distance) * self.max_horizontal_speed
-        
+
         self.velocity_sp.publish(vx, vy, vz, yaw_rate)
 
     def abs_rotate_to(self, target_deg: float, system: str = 'NED'):
@@ -205,3 +228,43 @@ class Drone:
     def build_path_from_point_to_point(
             self, start_point: tuple[float, float], end_point: tuple[float, float]) -> LineString:
         return LineString([(start_point[0], start_point[1]), (end_point[0], end_point[1])])
+    
+    def path_straightness_factor(self, path: LineString, angle_threshold: float = 20.0) -> float:
+        """
+        Evaluates the straightness of a path from 0 to 1.
+        
+        Args:
+            path: LineString to analyze
+            angle_threshold: Angle threshold in degrees (default 20°)
+        
+        Returns:
+            float: 1.0 = perfectly straight, 0.0 = contains bends > angle_threshold
+        """
+        if path.is_empty or len(path.coords) < 1.5:
+            return 1.0
+        
+        coords = list(path.coords)
+        max_deviation = 0.0
+        
+        for i in range(1, len(coords) - 1):
+            v1 = (coords[i][0] - coords[i-1][0], coords[i][1] - coords[i-1][1])
+            v2 = (coords[i+1][0] - coords[i][0], coords[i+1][1] - coords[i][1])
+            
+            len1 = math.sqrt(v1[0]**2 + v1[1]**2)
+            len2 = math.sqrt(v2[0]**2 + v2[1]**2)
+            
+            if len1 > 0.1 and len2 > 0.1:
+                cos_angle = (v1[0]*v2[0] + v1[1]*v2[1]) / (len1 * len2)
+                cos_angle = max(-1, min(1, cos_angle))
+                
+                angle = math.degrees(math.acos(abs(cos_angle)))
+                deviation_angle = 180 - angle
+                
+                max_deviation = max(max_deviation, deviation_angle)
+        
+        if max_deviation > angle_threshold:
+            return 0.0
+        
+        return 1.0 - (max_deviation / angle_threshold)
+
+    

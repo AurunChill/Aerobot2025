@@ -36,14 +36,12 @@ class Visualizer:
     def _setup_data_queues(self) -> None:
         self.camera_queue = queue.Queue(maxsize=DEFAULT_QUEUE_SIZE)
         self.camera_down_queue = queue.Queue(maxsize=DEFAULT_QUEUE_SIZE)
-        self.depth_queue = queue.Queue(maxsize=DEFAULT_QUEUE_SIZE)
         self.lidar_queue = queue.Queue(maxsize=DEFAULT_QUEUE_SIZE)
         self.path_queue = queue.Queue(maxsize=PATH_QUEUE_SIZE)
 
     def _initialize_data_storage(self) -> None:
         self.camera_image = None
         self.camera_down_image = None
-        self.depth_image = None
         self.lidar_data = None
         self.paths = []
 
@@ -105,13 +103,6 @@ class Visualizer:
         processed = self._process_camera_down_image(image, qr_detections)
         self.camera_down_image = processed
         self._queue_update(processed, self.camera_down_queue)
-
-    def update_depth(self, depth_image: np.ndarray) -> None:
-        if depth_image is None:
-            return
-        depth_colormap = self._create_depth_colormap(depth_image)
-        self.depth_image = depth_colormap
-        self._queue_update(depth_colormap, self.depth_queue)
 
     def update_lidar(self, ranges: list[float], angles: list[float], gaps: list = None,
                      room_polygon=None, scan_path=None) -> None:
@@ -177,30 +168,6 @@ class Visualizer:
             cv2.putText(image, text, (int(x0), int(y0) - 10),
                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
             
-    def _create_depth_colormap(self, depth_image: np.ndarray) -> np.ndarray:
-        valid_mask = np.isfinite(depth_image) & (depth_image > 0)
-        
-        if not np.any(valid_mask):
-            processed = np.zeros((depth_image.shape[0], depth_image.shape[1], 3), dtype=np.uint8)
-            cv2.putText(processed, "No valid depth data", (10, 30),
-                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-            return processed
-
-        valid_depths = depth_image[valid_mask]
-        min_depth, max_depth = np.min(valid_depths), np.max(valid_depths)
-
-        depth_normalized = np.zeros_like(depth_image, dtype=np.uint8)
-        if max_depth > min_depth:
-            depth_normalized[valid_mask] = (
-                (depth_image[valid_mask] - min_depth) / (max_depth - min_depth) * 255
-            ).astype(np.uint8)
-            
-        processed = cv2.applyColorMap(depth_normalized, cv2.COLORMAP_JET)
-        processed[~valid_mask] = [0, 0, 0]
-        
-        cv2.putText(processed, f"Range: {min_depth:.1f}-{max_depth:.1f}m",
-                   (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-        return processed
 
     def _queue_update(self, data: Any, target_queue: queue.Queue) -> None:
         try:
@@ -235,14 +202,6 @@ class Visualizer:
             except (queue.Empty, Exception):
                 pass
 
-            # Forward depth updates
-            try:
-                depth_img = self.depth_queue.get_nowait()
-                self._proc_queue.put_nowait({'cmd': 'depth', 'img': depth_img})
-                sent_any = True
-            except (queue.Empty, Exception):
-                pass
-
             # Forward lidar updates
             try:
                 lidar_data = self.lidar_queue.get_nowait()
@@ -271,7 +230,6 @@ def _viz_process_main(cmd_queue: mp.Queue) -> None:
     gui_state = {
         'camera_image': None,
         'camera_down_image': None,
-        'depth_image': None,
         'lidar_data': None,
         'paths': []
     }
@@ -299,7 +257,7 @@ def _viz_process_main(cmd_queue: mp.Queue) -> None:
                 if cmd == 'exit':
                     running = False
                     break
-                elif cmd in ['camera', 'camera_down', 'depth']:
+                elif cmd in ['camera', 'camera_down']:
                     gui_state[f'{cmd}_image'] = msg.get('img')
                     updated = True
                 elif cmd == 'lidar':
@@ -338,11 +296,10 @@ def _setup_figure():
     axes = {
         'camera': fig.add_subplot(gs[0, 0]),
         'camera_down': fig.add_subplot(gs[0, 1]),
-        'depth': fig.add_subplot(gs[0, 2]),
         'lidar': fig.add_subplot(gs[1, :])
     }
 
-    for ax_name in ['camera', 'camera_down', 'depth']:
+    for ax_name in ['camera', 'camera_down']:
         axes[ax_name].set_title(ax_name.replace('_', ' ').title())
         axes[ax_name].axis('off')
 
@@ -359,7 +316,7 @@ def _setup_figure():
 def _update_display(gui_state, fig, axes):
     try:
         # Update camera displays
-        for cam_type in ['camera', 'camera_down', 'depth']:
+        for cam_type in ['camera', 'camera_down']:
             image_data = gui_state.get(f'{cam_type}_image')
             if image_data is not None:
                 ax = axes[cam_type]
