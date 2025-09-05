@@ -267,4 +267,27 @@ class Drone:
         
         return 1.0 - (max_deviation / angle_threshold)
 
-    
+    def move_forward(self, speed: float):
+        """
+        Move the drone forward in the direction of its current yaw using velocity setpoints.
+
+        Args:
+            speed (float): Speed in m/s (positive = forward, negative = backward).
+        """
+        speed = max(-self.max_horizontal_speed, min(self.max_horizontal_speed, speed))
+
+        yaw_deg = self.info_sens.get_yaw('ENU')
+        yaw_rad = math.radians(yaw_deg)
+
+        vx = speed * math.cos(yaw_rad)
+        vy = speed * math.sin(yaw_rad)
+        # this part regulates pitch. It makes drone more stable, but requires a position sensor
+        current_z = self.info_sens.position.z
+        height_error = self.height - current_z
+        if abs(height_error) < self.HEIGHT_ERROR_DIST:
+            vz = (self.max_vertical_speed * (height_error / self.HEIGHT_ERROR_DIST)
+                  if abs(height_error) > 0.1 else 0.0)
+        else:
+            vz = self.max_vertical_speed * math.copysign(1, height_error)
+
+        self.velocity_sp.publish(vx=vx, vy=vy, yaw_rate=0)

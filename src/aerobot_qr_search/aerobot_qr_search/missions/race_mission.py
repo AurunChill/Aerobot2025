@@ -19,6 +19,8 @@ class RaceMission(Mission):
     def __init__(self, drone: Drone):
         super().__init__(name='Race mission', drone=drone)
         self.status = 'takeoff'
+        self.path_timeout = 20
+        self.speed = 100
 
     def on_mission_start(self):
         self.drone.height = self.HEIGHT
@@ -32,18 +34,21 @@ class RaceMission(Mission):
 
         match self.status:
             case 'takeoff':
-                if self.drone.info_sens.position.z > self.HEIGHT * 0.98:
+                if self.drone.at_height:
                     self.logger.info('new status: find_path')
                     self.status = 'find_path'
             case 'find_path':
                 self._find_path()
-                if self.drone.path:
-                    self.logger.info(f'path: {self.drone.path} angle: {self.drone.info_sens.get_yaw()}')
-                    self.logger.info('new status: wait')
-                    self.status = 'wait'
+                self.drone.move_forward(self.speed)
+                self.logger.info(f'angle: {self.drone.info_sens.get_yaw()}')
+                self.logger.info('new status: wait')
+                self.status = 'wait'
             case 'wait':
-                if self.drone.progress > 0.5:
+                self.drone.move_forward(self.speed)
+                self.path_timeout -= 1
+                if self.path_timeout == 0:
                     self.status = 'find_path'
+                    self.path_timeout = 20
 
     def _find_path(self):
         camera_down_img = self.drone.camera_down.get_cv_image()
@@ -62,11 +67,9 @@ class RaceMission(Mission):
             self.drone.info_sens.get_yaw(),
             point
         )
-        path = _make_path_to_point(drone_pos[:2], goal)
         angle = _get_angle_between_points(drone_pos, goal)
 
         self.drone.abs_rotate_to(angle)
-        self.drone.path = path
 
 
 def _get_path_points(img: np.ndarray) -> np.ndarray:
@@ -77,12 +80,6 @@ def _get_path_points(img: np.ndarray) -> np.ndarray:
     skeleton = cv2.ximgproc.thinning(binary)
     points = np.column_stack(np.where(skeleton > 0))
     return points
-
-def _make_path_to_point(start: tuple[float, float], end: tuple[float, float]) -> LineString:
-    return LineString([
-        Point(*start),
-        Point(*end)
-    ])
 
 def _convert_pix_offset_to_position(
     drone_position: tuple[float, float, float],
