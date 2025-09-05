@@ -2,15 +2,13 @@ import math
 import cv2
 import numpy as np
 
-from shapely.geometry import LineString, Point
-
 from aerobot_qr_search.drone import Drone
 from aerobot_qr_search.missions.missions import Mission
-from aerobot_qr_search.global_local import GlobalLocal
 
 
 CAM_ANGLE = np.radians(69), np.radians(42)
 IMG_SIZE = 1280, 720
+IMG_CENTER = IMG_SIZE[0] // 2, IMG_SIZE[1] // 2
 
 
 class RaceMission(Mission):
@@ -21,6 +19,7 @@ class RaceMission(Mission):
         self.status = 'takeoff'
         self.path_timeout = 20
         self.speed = 20
+        self.path_angle = 0
 
     def on_mission_start(self):
         self.drone.height = self.HEIGHT
@@ -38,12 +37,14 @@ class RaceMission(Mission):
                     self.logger.info('new status: find_path')
                     self.status = 'find_path'
             case 'find_path':
+                self.drone.rotate_to(self.path_angle)
                 self.drone.move_forward(self.speed)
                 self._find_path()
                 self.logger.info(f'angle: {self.drone.info_sens.get_yaw()}')
                 self.logger.info('new status: wait')
                 self.status = 'wait'
             case 'wait':
+                self.drone.rotate_to(self.path_angle)
                 self.drone.move_forward(self.speed)
                 self.path_timeout -= 1
                 if self.path_timeout == 0:
@@ -60,16 +61,7 @@ class RaceMission(Mission):
                 break
         else:
             return
-
-        drone_pos = self.drone.info_sens.position.x, self.drone.info_sens.position.y, self.drone.info_sens.position.z
-        goal = _convert_pix_offset_to_position(
-            drone_pos,
-            self.drone.info_sens.get_yaw(),
-            point
-        )
-        angle = _get_angle_between_points(drone_pos, goal)
-
-        self.drone.abs_rotate_to(angle)
+        self.path_angle = _get_image_angle(point)
 
 
 def _get_path_points(img: np.ndarray) -> np.ndarray:
@@ -81,26 +73,10 @@ def _get_path_points(img: np.ndarray) -> np.ndarray:
     points = np.column_stack(np.where(skeleton > 0))
     return points
 
-def _convert_pix_offset_to_position(
-    drone_position: tuple[float, float, float],
-    drone_angle: float,
-    coords_on_img: tuple[int, int],
-) -> tuple[float, float]:
-    drone_on_img = IMG_SIZE[0] / 2, IMG_SIZE[1] / 2
-    drone_angle = np.deg2rad(drone_angle - 90)
-    dx, dy = coords_on_img[0] - drone_on_img[0], coords_on_img[1] - drone_on_img[1]
-    scale_dx = 2*drone_position[2]*np.tan(CAM_ANGLE[0]/2)/IMG_SIZE[0]*dx
-    scale_dy = 2*drone_position[2]*np.tan(CAM_ANGLE[1]/2)/IMG_SIZE[1]*dy
-    cos_a, sin_a = np.cos(drone_angle), np.sin(drone_angle)
-    real_dx = scale_dx * cos_a - scale_dy * sin_a
-    real_dy = scale_dx * sin_a + scale_dy * cos_a
-    new_drone_position = drone_position[0] + real_dx, drone_position[1] + real_dy
-    return new_drone_position
 
-def _get_angle_between_points(
-    point1: tuple[float, float],
-    point2: tuple[float, float]
-) -> float:
-    vector = point2[0] - point1[0], point2[1] - point1[1]
-    return -math.degrees(math.atan2(vector[1], vector[0])) + 90
+def _get_image_angle(point: tuple[float, float]) -> float:
+    return 180 - math.degrees(math.atan2(
+        point[1] - IMG_CENTER[0],
+        point[0] - IMG_CENTER[1]
+    ))
 
