@@ -20,7 +20,7 @@ class RaceMission(Mission):
         super().__init__(name='Race mission', drone=drone)
         self.status = 'takeoff'
         self.path_timeout = 20
-        self.speed = 100
+        self.speed = 20
 
     def on_mission_start(self):
         self.drone.height = self.HEIGHT
@@ -38,8 +38,8 @@ class RaceMission(Mission):
                     self.logger.info('new status: find_path')
                     self.status = 'find_path'
             case 'find_path':
-                self._find_path()
                 self.drone.move_forward(self.speed)
+                self._find_path()
                 self.logger.info(f'angle: {self.drone.info_sens.get_yaw()}')
                 self.logger.info('new status: wait')
                 self.status = 'wait'
