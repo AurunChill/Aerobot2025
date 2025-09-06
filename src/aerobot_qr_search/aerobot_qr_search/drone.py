@@ -290,4 +290,5 @@ class Drone:
         else:
             vz = self.max_vertical_speed * math.copysign(1, height_error)
 
-        self.velocity_sp.publish(vx=vx, vy=vy, vz=vz)
+        yaw_rate = self._calculate_yaw()
+        self.velocity_sp.publish(vx=vx, vy=vy, vz=vz, yaw_rate=yaw_rate)

@@ -12,13 +12,12 @@ IMG_CENTER = IMG_SIZE[0] // 2, IMG_SIZE[1] // 2
 
 
 class RaceMission(Mission):
-    HEIGHT = 1
+    HEIGHT = 1.5
  
     def __init__(self, drone: Drone):
         super().__init__(name='Race mission', drone=drone)
         self.status = 'takeoff'
-        self.path_timeout = 20
-        self.speed = 20
+        self.speed = 1.5
         self.path_angle = 0
 
     def on_mission_start(self):
@@ -29,10 +28,9 @@ class RaceMission(Mission):
         pass
 
     def on_setpoint_callback(self):
-        self.drone.update_navigation()
-
         match self.status:
             case 'takeoff':
+                self.drone.update_navigation()
                 if self.drone.at_height:
                     self.logger.info('new status: find_path')
                     self.status = 'find_path'
@@ -40,16 +38,7 @@ class RaceMission(Mission):
                 self.drone.rotate_to(self.path_angle)
                 self.drone.move_forward(self.speed)
                 self._find_path()
-                self.logger.info(f'angle: {self.drone.info_sens.get_yaw()}')
-                self.logger.info('new status: wait')
-                self.status = 'wait'
-            case 'wait':
-                self.drone.rotate_to(self.path_angle)
-                self.drone.move_forward(self.speed)
-                self.path_timeout -= 1
-                if self.path_timeout == 0:
-                    self.status = 'find_path'
-                    self.path_timeout = 20
+                self.logger.info(f'TURN INFO: {self.path_angle}/{self.drone.info_sens.get_yaw(system='ENU')}')
 
     def _find_path(self):
         camera_down_img = self.drone.camera_down.get_cv_image()
