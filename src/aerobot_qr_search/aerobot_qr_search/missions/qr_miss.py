@@ -170,7 +170,10 @@ class QrMiss(Mission):
         self.scan_position = self.drone.info_sens.position
         self.scan_yaw = self.drone.info_sens.get_yaw()
 
-        scan_data = self._define_short()
+        scan_data = self.drone.lidar.get_room_data(
+            distance_from_wall=self.SCAN_DISTANCE_FROM_WALL,
+            b_step=self.SCAN_STEP
+        )
         ranges, angles, gaps, room_polygon, path = scan_data
 
         if self.drone.visualizer:
@@ -368,7 +371,10 @@ class QrMiss(Mission):
             self.scan_yaw = self.drone.info_sens.get_yaw()
 
             try:
-                scan_data = self._define_short()
+                scan_data = self.drone.lidar.get_room_data(
+                    distance_from_wall=self.SCAN_DISTANCE_FROM_WALL,
+                    b_step=self.SCAN_STEP   
+                )
                 ranges, angles, gaps, room_polygon, path = scan_data
                 if self.drone.visualizer:
                     self.drone.visualizer.update_lidar(ranges, angles, gaps, room_polygon, path)
@@ -755,46 +761,6 @@ class QrMiss(Mission):
                 best_data = data
                 
         return best_data
-
-
-    def _define_short(self) -> tuple:
-        """
-        Selects the shortest and simplest scan direction.
-
-        - Rotates lidar at ±0°, ±45°, ±90° relative to scan yaw.
-        - Chooses path with fewest turns; breaks ties by path length.
-
-        Returns:
-            tuple: Best lidar scan data (polygon, gaps, etc.).
-        """
-        init_angle = self.scan_yaw - self.drone.info_sens.get_yaw()
-        init_angle = (init_angle + 180) % 360 - 180
-        results = [self.drone.lidar.get_room_data(
-            distance_from_wall=self.SCAN_DISTANCE_FROM_WALL,
-            b_angle=angle,
-            b_step=self.SCAN_STEP
-        ) for angle in [
-            init_angle, init_angle + 45, init_angle + 90,
-            init_angle - 45, init_angle - 90
-        ]]
-
-        min_idx = -1
-        for i, data in enumerate(results):
-            if min_idx == -1:
-                min_idx = i
-            _, _, _, _, path = data
-            _, _, _, _, min_path = results[min_idx]
-
-            path_turns = Utils.count_path_turns(path)
-            min_turns = Utils.count_path_turns(min_path)
-
-            if path_turns < min_turns:
-                min_idx = i
-            elif path_turns == min_turns:
-                if path.length < min_path.length:
-                    min_idx = i
-
-        return results[min_idx]
 
     def _move_to_next_gap(self):
         """
@@ -1191,43 +1157,3 @@ class Utils:
         has_neg = (d1 < 0) or (d2 < 0) or (d3 < 0)
         has_pos = (d1 > 0) or (d2 > 0) or (d3 > 0)
         return not (has_neg and has_pos)
-
-    @staticmethod
-    def count_path_turns(path: LineString, angle_threshold: float = 30.0) -> int:
-        """
-        Counts the number of turns (bends) in a path.
-
-        - Uses angle between successive path segments.
-        - Ignores very short segments.
-        - Counts only turns larger than `angle_threshold`.
-
-        Args:
-            path (LineString): Path to evaluate.
-            angle_threshold (float): Minimum angle (degrees) considered a turn.
-
-        Returns:
-            int: Number of turns.
-        """
-        if path.is_empty or len(path.coords) < 3:
-            return 0
-
-        coords = list(path.coords)
-        turn_count = 0
-
-        for i in range(1, len(coords) - 1):
-            v1 = (coords[i][0] - coords[i-1][0], coords[i][1] - coords[i-1][1])
-            v2 = (coords[i+1][0] - coords[i][0], coords[i+1][1] - coords[i][1])
-
-            len1 = math.sqrt(v1[0]**2 + v1[1]**2)
-            len2 = math.sqrt(v2[0]**2 + v2[1]**2)
-
-            if len1 > 0.1 and len2 > 0.1: 
-                cos_angle = (v1[0]*v2[0] + v1[1]*v2[1]) / (len1 * len2)
-                cos_angle = max(-1, min(1, cos_angle))  # Clamp to [-1, 1]
-
-                angle = math.degrees(math.acos(cos_angle))
-
-                if angle > angle_threshold:
-                    turn_count += 1
-
-        return turn_count

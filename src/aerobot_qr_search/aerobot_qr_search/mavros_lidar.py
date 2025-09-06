@@ -387,24 +387,6 @@ class Lidar(MavrosSensor):
         logf(f"[filtrate_gaps] Result: accepted {len(kept)} out of {len(gaps)} candidate gaps.")
         return kept
 
-    def filter_by_degree(self, degree: int) -> list:
-        """Return scan samples sampled per `degree` integer bins.
-
-        Args:
-            degree (int): Degree step (e.g. 10 returns one sample per 10°).
-
-        Returns:
-            list: Sampled (range, angle) tuples.
-        """
-        result = []
-        cur_int_deg = None
-        data = list(zip(self.get_ranges(), self.get_angles()))
-        for range_val, angle in data:
-            int_deg = int(math.degrees(angle))
-            if int_deg % degree == 0 and int_deg != cur_int_deg:
-                result.append((range_val, angle))
-                cur_int_deg = int(angle)
-        return result
 
     def create_room_polygon(self, ranges: list = None, angles: list = None) -> Polygon:
         """Build a polygon for the room from filtered LiDAR points.
@@ -446,83 +428,151 @@ class Lidar(MavrosSensor):
         
         return poly
 
-    def boustrophedon_path(self, poly: Polygon, step: float, angle: float = 0.0,
-                           safety_margin: float = 1.0, corner_radius: float = 0.3) -> LineString:
-        """Generate boustrophedon coverage path inside polygon.
-
-        The generated path respects a safety margin and inserts safe corner
-        transitions when direct straight connections would leave the safe area.
+    def boustrophedon_path(self, poly: Polygon, step: float,
+                          safety_margin: float = 1.0,
+                          corridor_margin: float = 0.5,
+                          corner_radius: float = 0.3) -> LineString:
+        """
+        Generates a smart boustrophedon path that aligns with walls and enters
+        narrow corridors.
 
         Args:
-            poly (Polygon): The room polygon.
-            step (float): Sweep step between adjacent boustrophedon lines.
-            angle (float): Rotation angle (degrees) used to align sweeps.
-            safety_margin (float): Safety margin from walls (meters).
-            corner_radius (float): Corner safety radius (meters).
+            poly (Polygon): Room polygon.
+            step (float): Step between parallel lines of the path.
+            safety_margin (float): Safe distance from walls in wide zones (for turns).
+            corridor_margin (float): Distance from walls for path generation (allows entering narrow places).
+            corner_radius (float): Radius for smoothing corners.
 
         Returns:
-            LineString: Path made of connected line segments (may be empty).
+            LineString: Final path for the drone.
         """
-        safe_poly = poly.buffer(-safety_margin)
-        if safe_poly.is_empty:
-            print(f"Area too small for safety margin {safety_margin}m")
+        if poly.is_empty:
             return LineString()
 
-        corner_safe_poly = poly.buffer(-(safety_margin + corner_radius))
-        if corner_safe_poly.is_empty:
-            corner_safe_poly = safe_poly
+        # 1. Automatically determine the best angle based on the longest wall
+        angle = self._find_best_path_angle(poly)
 
-        rotated = rotate(safe_poly, -angle, origin='centroid', use_radians=False)
-        corner_rotated = rotate(corner_safe_poly, -angle, origin='centroid', use_radians=False)
-        minx, miny, maxx, maxy = rotated.bounds
+        # 2. Create two safety polygons:
+        coverage_poly = poly.buffer(-corridor_margin)
+        if coverage_poly.is_empty:
+            self.logger.warning(f"Room is too narrow even for corridor_margin={corridor_margin}m")
+            return LineString()
 
+        primary_safe_poly = poly.buffer(-safety_margin)
+
+        # 3. Rotate polygons to work in aligned coordinate system
+        rotated_coverage = rotate(coverage_poly, -angle, origin='centroid', use_radians=False)
+        # Rotate primary safety polygon for checking connections
+        rotated_primary = rotate(primary_safe_poly, -angle, origin='centroid', use_radians=False)
+
+        minx, miny, maxx, maxy = rotated_coverage.bounds
+        if maxy <= miny:
+            return LineString()
+
+        # 4. Generate Y-coordinates for path lines (with clipping to bounds)
+        y_coords = [miny]
+        current_y = miny + step
+        while current_y < maxy:
+            y_coords.append(current_y)
+            current_y += step
+        y_coords.append(maxy)
+        if len(y_coords) >= 2 and (y_coords[-1] - y_coords[-2]) < 0.5:
+            y_coords.pop(-2)  # Remove the second-to-last line if it's too close to the last one
+
+        # 5. Build the path
         path_points = []
-        y = miny + step / 2.0
         flip = False
         prev_end_point = None
 
-        while y <= maxy - step / 2.0:
+        for y in y_coords:
             line = LineString([(minx - 1, y), (maxx + 1, y)])
-            intersection = rotated.intersection(line)
+            intersection = rotated_coverage.intersection(line)
 
             if not intersection.is_empty:
+                coords = []
                 if isinstance(intersection, LineString):
                     coords = list(intersection.coords)
-                else:
+                elif hasattr(intersection, 'geoms'):
                     segments = [g for g in intersection.geoms if isinstance(g, LineString)]
+                    if not segments:
+                        continue
                     segments.sort(key=lambda s: s.bounds[0], reverse=flip)
-                    coords = []
                     for seg in segments:
                         coords.extend(list(seg.coords))
 
                 if flip and coords:
                     coords.reverse()
 
-                if prev_end_point and coords:
-                    start_point = coords[0]
-                    direct_line = LineString([prev_end_point, start_point])
-                    if not corner_rotated.contains(direct_line):
-                        corner_points = self._create_safe_corner(prev_end_point, start_point, corner_rotated, corner_radius)
-                        path_points.extend(corner_points)
-                    else:
-                        path_points.append(start_point)
-
                 if coords:
+                    start_point = coords[0]
+                    if prev_end_point:
+                        direct_line = LineString([prev_end_point, start_point])
+
+                        # 6. SMART CONNECTION LOGIC
+                        # If direct connection is safe (inside wide polygon), use it
+                        if not rotated_primary.is_empty and rotated_primary.contains(direct_line):
+                            path_points.append(start_point)
+                        else:
+                            # Otherwise, we enter/exit a narrow corridor.
+                            # Build a safe turn, oriented by corridor geometry.
+                            corner_points = self._create_safe_corner(
+                                prev_end_point, start_point, rotated_coverage, corner_radius
+                            )
+                            path_points.extend(corner_points)
+
+                    # Add points of the current line
                     if not path_points:
                         path_points.extend(coords)
                     else:
                         path_points.extend(coords[1:])
+
                     prev_end_point = coords[-1]
 
                 flip = not flip
 
-            y += step
-
         if len(path_points) > 1:
             path = LineString(path_points)
-            return rotate(path, angle, origin=safe_poly.centroid, use_radians=False)
+            # 7. Return the path in the original coordinate system
+            return rotate(path, angle, origin=coverage_poly.centroid, use_radians=False)
 
         return LineString()
+    
+    def _find_best_path_angle(self, poly: Polygon) -> float:
+        """
+        Analyzes the polygon and finds the angle of its longest wall.
+
+        Args:
+            poly (Polygon): Room polygon.
+
+        Returns:
+            float: Angle in degrees for optimal boustrophedon path.
+        """
+        if poly.is_empty or not hasattr(poly, 'exterior'):
+            return 0.0
+
+        coords = list(poly.exterior.coords)
+        if len(coords) < 2:
+            return 0.0
+
+        longest_dist_sq = 0
+        best_segment = None
+
+        # Find the longest segment (wall)
+        for i in range(len(coords) - 1):
+            p1 = coords[i]
+            p2 = coords[i+1]
+            dist_sq = (p2[0] - p1[0])**2 + (p2[1] - p1[1])**2
+            if dist_sq > longest_dist_sq:
+                longest_dist_sq = dist_sq
+                best_segment = (p1, p2)
+
+        if best_segment is None:
+            return 0.0
+
+        # Compute the angle of this segment
+        p1, p2 = best_segment
+        angle_rad = math.atan2(p2[1] - p1[1], p2[0] - p1[0])
+        return math.degrees(angle_rad)
 
     def _create_safe_corner(self, start: tuple, end: tuple, safe_poly: Polygon, radius: float) -> list:
         """Create intermediate points for a safe corner transition.
@@ -560,7 +610,7 @@ class Lidar(MavrosSensor):
 
     def get_room_data(self, 
         distance_from_wall: float = 1,
-        b_step: float = 0.8, b_angle: float = 0.0
+        b_step: float = 0.8,
         ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString]:
         """Process the current scan and produce room geometry, path.
 
@@ -595,8 +645,8 @@ class Lidar(MavrosSensor):
         # note: we map original start_thresh param to gap_diff implicitly
         filtered_ranges, filtered_angles, gaps = self.filtrate_find_gaps(
             ranges, angles,
-            start_thresh=0.8,    # used as gap_diff in Manhattan detector
-            min_gap_width=0.3,
+            start_thresh=1.5,    # used as gap_diff in Manhattan detector
+            min_gap_width=1,
             max_gap_width=2.65
         )
 
@@ -609,7 +659,7 @@ class Lidar(MavrosSensor):
 
         # build path
         path = self.boustrophedon_path(
-            room_polygon, b_step, b_angle,
+            room_polygon, b_step,
             safety_margin=distance_from_wall,
             corner_radius=0.3
         )
@@ -620,61 +670,6 @@ class Lidar(MavrosSensor):
 
         # Return the shifted raw ranges/angles, the kept_gaps, and geometry
         return ranges, angles, kept_gaps, room_polygon, path
-    
-
-    def get_view_gap(self, drone_yaw_enu: float, view_deg_enu: float, fov_deg: int = 90) -> Optional[Gap]:
-        """
-        Scans in a limited "Field of Interest" around a specific global angle
-        and returns the most prominent gap found. The drone's current yaw must be provided.
-
-        Args:
-            drone_yaw_enu (float): The current absolute yaw of the drone in ENU degrees.
-            view_deg_enu (float): The absolute ENU angle (in degrees) to look at.
-            fov_deg (int): The total field of view in degrees to scan (e.g., 90 means +/- 45°).
-
-        Returns:
-            Optional[Gap]: The widest Gap object found in the FoV, or None if no gap is found.
-        """
-        self.logger.info(f"Performing a focused scan at {view_deg_enu:.1f}° ENU with a {fov_deg}° FoV.")
-        
-        full_ranges = self.get_ranges()
-        full_angles_rad = self.get_angles()
-        
-        view_ranges = []
-        view_angles = []
-
-        half_fov = fov_deg / 2.0
-        for r, angle_rad in zip(full_ranges, full_angles_rad):
-            if not math.isfinite(r):
-                continue
-            
-            scan_point_deg_enu = (drone_yaw_enu + math.degrees(angle_rad) + 360) % 360
-            
-            angle_diff = abs(scan_point_deg_enu - view_deg_enu)
-            if angle_diff > 180:
-                angle_diff = 360 - angle_diff
-            
-            if angle_diff <= half_fov:
-                view_ranges.append(r)
-                view_angles.append(angle_rad)
-        
-        if len(view_ranges) < 10:
-            self.logger.warning("Not enough LiDAR points in the focused view to detect a gap.")
-            return None
-
-        filtered_r, filtered_a, candidate_gaps = self.filtrate_find_gaps(
-            ranges=view_ranges, angles=view_angles
-        )
-        final_gaps = self.filtrate_gaps(filtered_r, filtered_a, candidate_gaps)
-
-        if not final_gaps:
-            self.logger.warning("No gaps found in the focused view.")
-            return None
-
-        best_gap = max(final_gaps, key=lambda g: g.width)
-        self.logger.info(f"Focused scan found a gap with width {best_gap.width:.2f}m.")
-        
-        return best_gap
 
     def print_full_info(self) -> None:
         """Log a readable dump of the latest LiDAR metadata and stats."""
