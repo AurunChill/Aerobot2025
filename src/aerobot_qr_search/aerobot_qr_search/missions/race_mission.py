@@ -17,8 +17,9 @@ class RaceMission(Mission):
     def __init__(self, drone: Drone):
         super().__init__(name='Race mission', drone=drone)
         self.status = 'takeoff'
-        self.speed = 1.5
-        self.path_angle = 0
+        self.speed = 1
+        self.path_angle = 11
+        self.line_width = 30
 
     def on_mission_start(self):
         self.drone.height = self.HEIGHT
@@ -34,11 +35,10 @@ class RaceMission(Mission):
                 if self.drone.at_height:
                     self.logger.info('new status: find_path')
                     self.status = 'find_path'
+                    self.drone.node.create_timer(1, self._find_path)
             case 'find_path':
-                self.drone.rotate_to(self.path_angle)
+                self.drone.abs_rotate_to(self.path_angle)
                 self.drone.move_forward(self.speed)
-                self._find_path()
-                self.logger.info(f'TURN INFO: {self.path_angle}/{self.drone.info_sens.get_yaw(system='ENU')}')
 
     def _find_path(self):
         camera_down_img = self.drone.camera_down.get_cv_image()
@@ -50,7 +50,9 @@ class RaceMission(Mission):
                 break
         else:
             return
-        self.path_angle = _get_image_angle(point)
+        point[1] += self.line_width
+        self.path_angle = _get_image_angle(point, IMG_CENTER) + self.drone.info_sens.get_yaw()
+        self.logger.info(f'TURN INFO: {self.path_angle:.2f}/{self.drone.info_sens.get_yaw():.2f}')
 
 
 def _get_path_points(img: np.ndarray) -> np.ndarray:
@@ -63,9 +65,12 @@ def _get_path_points(img: np.ndarray) -> np.ndarray:
     return points
 
 
-def _get_image_angle(point: tuple[float, float]) -> float:
-    return 180 - math.degrees(math.atan2(
-        point[1] - IMG_CENTER[0],
-        point[0] - IMG_CENTER[1]
+def _get_image_angle(
+    point1: tuple[float, float],
+    point2: tuple[float, float],
+) -> float:
+    return -math.degrees(math.atan2(
+        point2[0] - point1[1],
+        point2[1] - point1[0]
     ))
 

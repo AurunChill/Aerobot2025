@@ -3,6 +3,7 @@
 import threading
 import time
 import queue
+import math
 from typing import Any
 
 import cv2
@@ -172,12 +173,14 @@ class Visualizer:
                 if not points.any():
                     return processed
 
-                first_point = tuple(points[0][::-1])
+                first_point = list(points[0][::-1])
+                first_point[0] += 30
                 center = processed.shape[:2]
                 center = center[1] // 2, center[0] // 2
                 cv2.circle(processed, first_point, radius=16, color=(0, 0, 255), thickness=-1)
                 cv2.line(processed, center, first_point, color=(255, 0, 0), thickness=2)
                 cv2.circle(processed, center, radius=16, color=(0, 255, 0), thickness=-1)
+                cv2.putText(processed, str(int(-math.degrees(math.atan2(-first_point[0] + center[0], -first_point[1] + center[1])))), (center[0] - 50, center[1] - 50), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 3, cv2.LINE_AA)
 
         return processed
 
