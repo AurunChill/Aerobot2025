@@ -23,13 +23,15 @@ QR_COLORS = [(0, 255, 0), (255, 0, 0), (0, 0, 255), (255, 255, 0)]
 
 
 class Visualizer:
-    def __init__(self):
+    def __init__(self, vis_config=1):
         self.running = False
         self._viz_proc = None
         self._proc_queue = None
         self._forwarder_thread = None
         self._mp_ctx = mp.get_context('spawn')
-        
+
+        self.vis_config = vis_config
+ 
         self._setup_data_queues()
         self._initialize_data_storage()
 
@@ -153,11 +155,30 @@ class Visualizer:
     
     def _process_camera_down_image(self, image: np.ndarray, qr_detections: list) -> np.ndarray:
         processed = image.copy()
-        if qr_detections:
-            for i, (data, points, _) in enumerate(qr_detections):
-                if points is not None:
-                    color = QR_COLORS[i % len(QR_COLORS)]
-                    self._draw_qr_detection(processed, f"QR: {data}", points, color)
+        match self.vis_config:
+            case 1:
+                if qr_detections:
+                    for i, (data, points, _) in enumerate(qr_detections):
+                        if points is not None:
+                            color = QR_COLORS[i % len(QR_COLORS)]
+                            self._draw_qr_detection(processed, f"QR: {data}", points, color)
+            case 3:
+                binary = cv2.cvtColor(processed, cv2.COLOR_BGR2GRAY)
+                binary = 255 - binary
+                _, binary = cv2.threshold(binary, 254, 255, cv2.THRESH_BINARY)
+                skeleton = cv2.ximgproc.thinning(binary)
+                points = np.column_stack(np.where(skeleton > 0))
+
+                if not points.any():
+                    return processed
+
+                first_point = tuple(points[0][::-1])
+                center = processed.shape[:2]
+                center = center[1] // 2, center[0] // 2
+                cv2.circle(processed, first_point, radius=16, color=(0, 0, 255), thickness=-1)
+                cv2.line(processed, center, first_point, color=(255, 0, 0), thickness=2)
+                cv2.circle(processed, center, radius=16, color=(0, 255, 0), thickness=-1)
+
         return processed
 
     def _draw_qr_detection(self, image: np.ndarray, text: str, points: list, color: tuple[int, int, int]) -> None:
