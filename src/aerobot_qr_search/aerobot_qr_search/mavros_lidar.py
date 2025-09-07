@@ -539,38 +539,38 @@ class Lidar(MavrosSensor):
     
     def _find_best_path_angle(self, poly: Polygon) -> float:
         """
-        Analyzes the polygon and finds the angle of its longest wall.
+        Analyzes the polygon and finds the angle of its longest dimension using
+        the minimum rotated rectangle. This is more robust than finding the
+        longest single segment.
 
         Args:
             poly (Polygon): Room polygon.
 
         Returns:
-            float: Angle in degrees for optimal boustrophedon path.
+            float: Angle in degrees for the optimal boustrophedon path.
         """
-        if poly.is_empty or not hasattr(poly, 'exterior'):
+        if poly.is_empty or not hasattr(poly, 'exterior') or len(poly.exterior.coords) < 4:
             return 0.0
 
-        coords = list(poly.exterior.coords)
-        if len(coords) < 2:
-            return 0.0
+        # Get the minimum rotated rectangle that encloses the polygon
+        mrr = poly.minimum_rotated_rectangle
+        
+        x, y = mrr.exterior.coords.xy
+        coords = list(zip(x, y))
 
-        longest_dist_sq = 0
-        best_segment = None
+        # Calculate the squared lengths of the two perpendicular sides
+        edge_1_len_sq = (coords[1][0] - coords[0][0])**2 + (coords[1][1] - coords[0][1])**2
+        edge_2_len_sq = (coords[2][0] - coords[1][0])**2 + (coords[2][1] - coords[1][1])**2
 
-        # Find the longest segment (wall)
-        for i in range(len(coords) - 1):
-            p1 = coords[i]
-            p2 = coords[i+1]
-            dist_sq = (p2[0] - p1[0])**2 + (p2[1] - p1[1])**2
-            if dist_sq > longest_dist_sq:
-                longest_dist_sq = dist_sq
-                best_segment = (p1, p2)
-
-        if best_segment is None:
-            return 0.0
-
-        # Compute the angle of this segment
-        p1, p2 = best_segment
+        # Determine which edge is longer and find its angle
+        if edge_1_len_sq > edge_2_len_sq:
+            p1 = coords[0]
+            p2 = coords[1]
+        else:
+            p1 = coords[1]
+            p2 = coords[2]
+            
+        # Compute the angle of the longest side
         angle_rad = math.atan2(p2[1] - p1[1], p2[0] - p1[0])
         return math.degrees(angle_rad)
 

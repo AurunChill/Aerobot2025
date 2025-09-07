@@ -1,22 +1,144 @@
 from   enum import Enum
 import math
 from   typing import override
+from   collections import defaultdict, deque
+from   uuid import uuid4
 
-from   shapely.geometry import LineString, Point
+from   shapely.geometry import LineString, Point, Polygon, MultiPolygon
+from   shapely.ops import unary_union
+from   shapely.affinity import translate, rotate
 
 from   aerobot_qr_search.drone import Drone
+from   aerobot_qr_search.mavros_lidar import Gap
 from   aerobot_qr_search.missions.missions import Mission
 from   aerobot_qr_search.global_local import GlobalLocal
+from   aerobot_qr_search.pathfinder import SafePolygonPlanner
+
+
+class Room:
+    def __init__(self, 
+        path: LineString = None, polygon: Polygon | MultiPolygon = None, gaps: list[Gap] = None
+    ):
+        self.id = str(uuid4())
+        self.checked = False
+
+        self.path = path
+
+        self.gaps: list[Gap] = gaps
+
+        self.cur_poly: Polygon = polygon
+        self.prev_poly: Polygon = None
+        self.full_poly: Polygon | MultiPolygon= polygon
+
+    def get_common_gap(self, other: 'Room') -> Gap:
+        for gp1 in self.gaps:
+            for gp2 in other.gaps:
+                if gp1.in_range(other=gp2, radius=0.5):
+                    return gp1
+        return None
+    
+    def __hash__(self):
+        return hash(self.id)
+    
+    def __eq__(self, other: 'Room'):
+        if not isinstance(other, Room):
+            return False
+        return self.id == other.id
+    
+    def __repr__(self):
+        return f"Room(id='{self.id[:8]}...')"
+    
+
+class RoomGraph:
+    def __init__(self):
+        self.graph = defaultdict(list)
+        self.current_room = None
+
+    def add_room(self, room: Room):
+        if room in self.graph:
+            return
+        
+        neighbours = self.get_neighbours(new_room=room)
+        for neighbour in neighbours:
+            self.graph[neighbour].append(room)
+        
+        self.graph[room] = neighbours
+
+    def get_neighbours(self, room: Room) -> list[Room]:
+        all_existing_rooms = self.graph.keys()
+        neighbours = []
+        for existing_room in all_existing_rooms:
+            if room == existing_room:
+                continue
+
+            is_neighbour = False
+            for new_room_gap in room.gaps:
+                for existing_room_gap in existing_room.gaps:
+                    if new_room_gap.in_range(other=existing_room_gap, radius=0.5):
+                        neighbours.append(existing_room)
+                        is_neighbour = True
+                        break
+                if is_neighbour:
+                    break 
+        return neighbours
+
+    def get_next(self) -> list[Room]:
+        if not self.current_room:
+            return []
+
+        queue = deque([[self.current_room]])
+        visited = {self.current_room}
+
+        while queue:
+            path = queue.popleft()
+            last_room_in_path = path[-1]
+
+            for neighbour in self.graph.get(last_room_in_path, []):
+                if neighbour not in visited:
+                    new_path = path + [neighbour]
+                    
+                    if not neighbour.checked:
+                        return new_path[1:]
+                    
+                    visited.add(neighbour)
+                    queue.append(new_path)
+        return []
+
+    def __str__(self) -> str:
+        if not self.graph:
+            return "RoomGraph is empty."
+        
+        output_lines = ["RoomGraph Connections:"]
+        for room, neighbours in self.graph.items():
+            room_short_id = room.id.split('-')[0]
+            output_lines.append(f"  - Room [{room_short_id}] connects to:")
+            
+            if not neighbours:
+                output_lines.append("    -> (None)")
+            else:
+                for neighbour in neighbours:
+                    neighbour_short_id = neighbour.id.split('-')[0]
+                    output_lines.append(f"    -> Room [{neighbour_short_id}]")
+        return "\n".join(output_lines)
 
 
 class States(Enum):
     TAKEOFF = 'takeoff'
     SCAN = 'scan'
     SEARCH = 'search'
+    MOVE_NEW_ROOM = 'move_new_room'
+    MOVE_LAND = 'move_land'
+    LAND = 'land'
 
 
 class ObjMiss(Mission):
     FLIGHT_HEIGHT = 2
+
+    BOUF_DIST_FROM_WALL = 1.1
+    BOUF_STEP = 0.8
+
+    GAP_INTERSECT_RADIUS = 1.5
+    GAP_APPROACH_DIST = 1
 
     def __init__(self, drone: Drone):
         super().__init__(name="ObjMiss Mission :3", drone=drone)
@@ -25,8 +147,10 @@ class ObjMiss(Mission):
         self.scan_position = None
         self.scan_yaw = None
 
-        self.room_path = None
+        self.map: Polygon | MultiPolygon = None
+        self.rg = RoomGraph()
 
+        self.mission_completed = False
 
     @override
     def on_mission_start(self):
@@ -39,10 +163,14 @@ class ObjMiss(Mission):
 
     @override
     def on_mission_end(self):
-        pass
+        self.mission_completed = True
+        self.logger.warning('ObjMiss ended!')
 
     @override
     def on_setpoint_callback(self):
+        if self.mission_completed:
+            return
+
         self.drone.update_navigation()
 
         match self.state:
@@ -52,6 +180,12 @@ class ObjMiss(Mission):
                 self._process_scan()
             case States.SEARCH:
                 self._process_search()
+            case States.MOVE_NEW_ROOM:
+                self._process_move_new_room()
+            case States.MOVE_LAND:
+                self._process_move_land()
+            case States.LAND:
+                self._process_land()
 
     def _process_takeoff(self):
         self.logger.info(f'Height: {self.drone.info_sens.position.z}/{self.drone.height}')
@@ -65,35 +199,127 @@ class ObjMiss(Mission):
         self.scan_position = position
         self.scan_yaw = yaw
 
-        ranges, angles, gaps, poly, path = self.drone.lidar.get_room_data(distance_from_wall=1)
-        self.room_path = self._handle_path(path)
+        _, _, gaps, poly, path = self.drone.lidar.get_room_data(
+            distance_from_wall=self.BOUF_DIST_FROM_WALL,
+            b_step=self.BOUF_STEP
+        )
 
-        # self.drone.path = self.room_path
-        # self.state = States.SEARCH
+        if not self.rg.current_room:
+            self.rg.current_room = Room()
+
+        gaps = self._handle_gaps(gaps)
+        poly = self._handle_polygon(poly)
+        path = self._handle_path(path)
+
+        if not path.is_empty:
+            self.drone.path = path
+            self.state = States.SEARCH
+            return
+        
+        self.rg.add_room(self.rg.current_room)
+    
+        next_seq: list[Room] = self.rg.get_next()
+        pathfinder = SafePolygonPlanner(self.map)
+        target = next_seq[-1]
+
+        if len(next_seq) == 0:
+            path = pathfinder.find_path(
+                start=Point(position.x, position.y),
+                goal=Point(0, 0)
+            )
+            self.drone.path = path
+            self.state = States.MOVE_LAND
+            return
+        elif len(next_seq) == 1:
+            gap = self.rg.current_room.get_common_gap(target)
+        else:
+            parent = next_seq[-2]
+            gap = parent.get_common_gap(target)
+        pp1, pp2 = gap.find_approach_points(self.GAP_APPROACH_DIST)
+        target_point = pp1 if target.full_poly.contains(pp1) else pp2
+        path = pathfinder.find_path(
+            start=Point(position.x, position.y),
+            goal=Point(target_point[0], target_point[1])
+        )
+        
+        self.drone.path = path
+        self.state = States.MOVE_NEW_ROOM
 
     def _process_search(self):
-        self.logger.info(str(self.drone.at_end))
+        if self.drone.at_end and self.drone.stable:
+            self.state = States.SCAN
+
+    def _process_move_new_room(self):
+        if self.drone.at_end and self.drone.stable:
+            self.state = States.SCAN
+
+    def _process_move_land(self):
+        if self.drone.at_end and self.drone.stable:
+            self.drone.height = 0.1
+            self.state = States.LAND
+
+    def _process_land(self):
+        if self.drone.at_height:
+            self.drone.land_client.land()
+            self.mission_completed = True
+            self.state = None
+
+    def _handle_gaps(self, scaned_gaps: list[Gap]) -> bool:
+        gaps = []
+        room = self.rg.current_room
+
+        for gap in scaned_gaps:
+            gaps.append(GlobalLocal.gap_to_global(
+                gap, self.scan_position.x, self.scan_position.y, self.scan_yaw
+            ))
+
+        new_gaps_found = False
+        for gap in gaps:
+            if self._is_new_gap(gap):
+                self.logger.info(f"New gap detected: {str(gap)}")
+                room.gaps.append(gap)
+                new_gaps_found = True
+
+        return new_gaps_found
+
+    def _is_new_gap(self, gap: Gap) -> bool:
+        room = self.rg.current_room
+        for existing_gap in room.gaps:
+            if gap.in_range(other=existing_gap, radius=self.GAP_INTERSECT_RADIUS):
+                return False
+
+        return True
+    
+    def _handle_polygon(self, scaned_polygon: Polygon):
+        rotation_angle = self.scan_yaw if self.drone.yaw_system.lower() == 'enu' else 90.0 - self.scan_yaw
+        
+        global_polygon = rotate(scaned_polygon, rotation_angle, origin=(0, 0), use_radians=False)
+        global_polygon = translate(global_polygon, xoff=self.scan_position.x, yoff=self.scan_position.y)
+
+        room = self.rg.current_room
+        if room.cur_poly:
+            room.prev_poly, room.cur_poly = room.cur_poly, global_polygon
+        else:
+            room.cur_poly = global_polygon
+
+        if room.full_poly is None:
+            room.full_poly = global_polygon
+        else:
+            room.full_poly = unary_union([room.full_poly, global_polygon])
+
+        if self.map is None:
+            self.map = global_polygon
+        else:
+            self.map = unary_union([self.map, global_polygon])
 
     def _handle_path(self, scaned_path: LineString) -> LineString:
-        """
-        Converts a scanned local path into a usable global path.
-
-        - Transforms path from local to global coordinates.
-        - Ensures the path begins at drone’s position or continues from old path.
-        - Connects scan path with a small transition path.
-        - If path already exists, truncates overlapping sections.
-
-        Args:
-            scaned_path (LineString): Path detected in local coordinates.
-
-        Returns:
-            LineString: Cleaned, global path for drone navigation.
-        """
         global_path = GlobalLocal.path_to_global(
             path=scaned_path, yaw_deg=self.scan_yaw,
             origin_x=self.scan_position.x, origin_y=self.scan_position.y
         )
-        if not self.room_path:
+        
+        room = self.rg.current_room
+        if not room.path:
             global_path = Utils.define_begin_by_drone(self.drone, global_path)
         else:
             global_path = Utils.define_begin_by_old_path(global_path, self.room_path)
@@ -103,24 +329,18 @@ class ObjMiss(Mission):
             self.drone.build_path_to_point((gpx, gpy)), global_path
         )
         
-        if not self.room_path:
+        if not room.path:
             return global_path
-        return global_path
-        # return self._truncate_path(global_path)
-    
+        return self._truncate_path(global_path)
 
     def _truncate_path(self, path: LineString) -> LineString:
-        """
-        Removes path segments that lie inside the previously scanned polygon.
-
-        This ensures the drone doesn’t re-traverse already covered areas.
-        """
-        if not self.prev_poly:
+        room = self.rg.current_room
+        if not room.prev_poly:
             return path
 
         res_coords = []
         for coord in path.coords:
-            if not self.prev_poly.intersects(Point(coord)):
+            if not room.prev_poly.intersects(Point(coord)):
                 res_coords.append(coord)
 
         return LineString(res_coords)
