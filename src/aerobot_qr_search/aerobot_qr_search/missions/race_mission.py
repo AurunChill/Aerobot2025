@@ -10,13 +10,14 @@ from aerobot_qr_search.missions.missions import Mission
 
 CAM_ANGLE = np.radians(69), np.radians(42)
 IMG_SIZE = 1280, 720
-RELATIVE_SPEED = 3
+IMG_CENTER = 640, 360
+RELATIVE_SPEED = 1
 LINE_WIDTH = 0.132
 
 
 class RaceMission(Mission):
     HEIGHT = 1
- 
+
     def __init__(self, drone: Drone):
         super().__init__(name='Race mission', drone=drone)
         self.status = 'takeoff'
@@ -37,9 +38,11 @@ class RaceMission(Mission):
                 if self.drone.at_height:
                     self.logger.info('new status: find_path')
                     self.status = 'follow'
-                    self.drone.node.create_timer(1, self._find_path)
+                    self._find_path()
             case 'follow':
                 self.drone.abs_rotate_to(self.path_angle)
+                if self.drone.at_end:
+                    self._find_path()
         self.drone.update_navigation()
 
     def _find_path(self):
@@ -71,11 +74,11 @@ def _convert_pix_offset_to_position(
     coords_on_img: tuple[int, int],
 ) -> tuple[float, float, float]:
     drone_on_img = IMG_SIZE[0] / 2, IMG_SIZE[1] / 2
-    drone_angle = np.deg2rad(drone_angle - 90)
+    angle = np.deg2rad(drone_angle - 90)
     dx, dy = coords_on_img[0] - drone_on_img[0], coords_on_img[1] - drone_on_img[1]
     scale_dx = 2 * drone_position[2] * np.tan(CAM_ANGLE[0] / 2) / IMG_SIZE[0] * dx
     scale_dy = 2 * drone_position[2] * np.tan(CAM_ANGLE[1] / 2) / IMG_SIZE[1] * dy
-    cos_a, sin_a = np.cos(drone_angle), np.sin(drone_angle)
+    cos_a, sin_a = np.cos(angle), np.sin(angle)
     real_dx = scale_dx * cos_a - scale_dy * sin_a
     real_dy = scale_dx * sin_a + scale_dy * cos_a
     new_drone_position = (
@@ -98,17 +101,16 @@ def _get_line(
     image: np.ndarray
 ) -> np.ndarray:
 
-    binary = cv2.cvtColor(image, cv2.IMREAD_GRAYSCALE)
+    binary = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     binary = 255 - binary
     _, binary = cv2.threshold(binary, 254, 255, cv2.THRESH_BINARY)
+
     kernel = np.ones((3, 3), np.uint8)
     binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
     binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
     #skeleton = cv2.ximgproc.thinning(binary)
     #points = np.column_stack(np.where(skeleton > 0))
     points = np.column_stack(np.where(binary > 0))
-
-    #points = np.column_stack(np.where(skeleton > 0))
 
     return points
 
@@ -117,9 +119,8 @@ def _filter_points(
     points,
     speed: float,
 ) -> np.ndarray:
-
     if len(points) == 0:
-        return np.empty(0)
+        return []
 
     filtered = [points[0]]
 
@@ -134,6 +135,8 @@ def _filter_points(
 def _choose_points(
     points,
 ) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None]:
+    if len(points) == 0:
+      return None, None
 
     center = np.array((IMG_SIZE[0]/2, IMG_SIZE[1]/2))
     distances = np.linalg.norm(points - center, axis=1)
@@ -150,13 +153,9 @@ def _get_next_point(
     drone_position: tuple[float, float, float],
     drone_angle: float
 ) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None, float | None]:
-
-    speed_on_img = IMG_SIZE[0] / (2 * np.tan((CAM_ANGLE[0] + CAM_ANGLE[1]) / 2)) * RELATIVE_SPEED/ drone_position[2]
-    line_width_on_image = IMG_SIZE[0] / (2 * np.tan(CAM_ANGLE[0] / 2)) * LINE_WIDTH / drone_position[2]
+    speed_on_img = IMG_SIZE[0] / (2 * np.tan((CAM_ANGLE[0] + CAM_ANGLE[1]) / 2)) * 0.3 / drone_position[2]
 
     points = _get_line(image)
-    if len(points) == 0:
-        return None, None, None
 
     if drone_position[2] < 1.5: # подсчитать когда будут ирл данные
         cand1, cand2 = points[0], None
@@ -167,11 +166,12 @@ def _get_next_point(
     if cand1 is not None and cand2 is not None:
         cand1 = np.array(cand1)
         cand2 = np.array(cand2)
-        future_angle = _get_angle(tuple(cand1), tuple(cand2))
         cand1 = _convert_pix_offset_to_position(drone_position, drone_angle, cand1)
         cand2 = _convert_pix_offset_to_position(drone_position, drone_angle, cand2)
+        future_angle = _get_angle(tuple(cand1), tuple(cand2))
 
         return cand1, cand2, future_angle
     else:
         cand1 = _convert_pix_offset_to_position(drone_position, drone_angle, cand1)
-        return cand1, None, None
+        angle = _get_angle(drone_position, cand1)
+        return cand1, None, angle
