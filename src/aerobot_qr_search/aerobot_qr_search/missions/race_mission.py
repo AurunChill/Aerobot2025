@@ -10,7 +10,7 @@ from aerobot_qr_search.missions.missions import Mission
 
 CAM_ANGLE = np.radians(69), np.radians(42)
 IMG_SIZE = 1280, 720
-RELATIVE_SPEED = 3
+RELATIVE_SPEED = 1
 
 
 class RaceMission(Mission):
@@ -23,7 +23,9 @@ class RaceMission(Mission):
     def on_mission_start(self):
         self.drone.height = self.HEIGHT
         self.drone.safe_speed = True
-        self.angle = 11
+        self.path_angle = self.drone.info_sens.get_yaw()
+
+        self.logger.info(f"initial yaw: {self.path_angle}")
 
     def on_mission_end(self):
         pass
@@ -31,13 +33,13 @@ class RaceMission(Mission):
     def on_setpoint_callback(self):
         match self.status:
             case 'takeoff':
-                self.drone.update_navigation()
                 if self.drone.at_height:
                     self.logger.info('new status: find_path')
                     self.status = 'follow'
                     self.drone.node.create_timer(1, self._find_path)
             case 'follow':
-                self.drone.abs_rotate_to(self.angle)
+                self.drone.abs_rotate_to(self.path_angle)
+        self.drone.update_navigation()
 
 
     def _find_path(self):
@@ -58,11 +60,10 @@ class RaceMission(Mission):
             point
         )
         path = _make_path_to_point(drone_pos[:2], goal)
-        self.angle = _get_angle_between_points(drone_pos, goal)
+        self.path_angle = _get_angle_between_points(drone_pos, goal)
 
-        self.logger.info(f'path: {self.drone.path} angle: {self.drone.info_sens.get_yaw():.2f}/{self.angle:.2f}')
+        self.logger.info(f'path: {self.drone.path} angle: {self.drone.info_sens.get_yaw():.2f}/{self.path_angle:.2f}')
         self.drone.path = path
-        self.drone.update_navigation()
 
 
 def _get_path_points(img: np.ndarray) -> np.ndarray:
