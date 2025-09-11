@@ -35,7 +35,7 @@ class RaceMission(Mission):
     def on_setpoint_callback(self):
         match self.status:
             case 'takeoff':
-                if self.drone.at_height:
+                if self.drone.at_height and self.drone.stable:
                     self.logger.info('new status: find_path')
                     self.status = 'follow'
                     self._find_path()
@@ -105,13 +105,13 @@ def _get_line(
     binary = 255 - binary
     _, binary = cv2.threshold(binary, 254, 255, cv2.THRESH_BINARY)
 
+    kernel = np.ones((6, 6), np.uint8)
+    binary = cv2.erode(binary, kernel, cv2.BORDER_REFLECT) 
     kernel = np.ones((3, 3), np.uint8)
-    binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
-    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+    binary = cv2.erode(binary, kernel, cv2.BORDER_REFLECT) 
     #skeleton = cv2.ximgproc.thinning(binary)
     #points = np.column_stack(np.where(skeleton > 0))
     points = np.column_stack(np.where(binary > 0))
-
     return points
 
 
@@ -153,7 +153,7 @@ def _get_next_point(
     drone_position: tuple[float, float, float],
     drone_angle: float
 ) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None, float | None]:
-    speed_on_img = IMG_SIZE[0] / (2 * np.tan((CAM_ANGLE[0] + CAM_ANGLE[1]) / 2)) * 0.3 / drone_position[2]
+    speed_on_img = IMG_SIZE[0] / (2 * np.tan((CAM_ANGLE[0] + CAM_ANGLE[1]) / 2)) * 0.5 / drone_position[2]
 
     points = _get_line(image)
 
