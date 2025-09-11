@@ -41,8 +41,8 @@ class RaceMission(Mission):
                     self._find_path()
             case 'follow':
                 self.drone.abs_rotate_to(self.path_angle)
-                if self.drone.at_end:
-                    self._find_path()
+                # if self.drone.at_end:
+                #     self._find_path()
         self.drone.update_navigation()
 
     def _find_path(self):
@@ -166,12 +166,19 @@ def _get_next_point(
     if cand1 is not None and cand2 is not None:
         cand1 = np.array(cand1)
         cand2 = np.array(cand2)
+        image_angle = _get_angle(tuple(cand1), tuple(cand2))
+        print('-=-=-= image angle:', image_angle)
         cand1 = _convert_pix_offset_to_position(drone_position, drone_angle, cand1)
         cand2 = _convert_pix_offset_to_position(drone_position, drone_angle, cand2)
         future_angle = _get_angle(tuple(cand1), tuple(cand2))
+        print('-=-=-= real angle:', future_angle)
 
         return cand1, cand2, future_angle
     else:
+        angle = _get_angle(IMG_CENTER, cand1)
+        print('-=-=-= drone angle:', drone_angle)
+        print('-=-=-= image angle:', angle)
         cand1 = _convert_pix_offset_to_position(drone_position, drone_angle, cand1)
         angle = _get_angle(drone_position, cand1)
+        print('-=-=-= real angle:', angle)
         return cand1, None, angle
