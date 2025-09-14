@@ -156,6 +156,8 @@ def _get_next_point(
     speed_on_img = IMG_SIZE[0] / (2 * np.tan((CAM_ANGLE[0] + CAM_ANGLE[1]) / 2)) * 0.5 / drone_position[2]
 
     points = _get_line(image)
+    for point in points:
+        cv2.circle(image, point, 5, (0,255, 255), -1)
 
     if drone_position[2] < 1.5: # подсчитать когда будут ирл данные
         cand1, cand2 = points[0], None
@@ -167,7 +169,13 @@ def _get_next_point(
         cand1 = np.array(cand1)
         cand2 = np.array(cand2)
         image_angle = _get_angle(tuple(cand1), tuple(cand2))
+        print('-=-=-= points:', IMG_CENTER, cand1, cand2)
         print('-=-=-= image angle:', image_angle)
+
+        cv2.line(image, IMG_CENTER, cand1, (255, 0, 0), 5)
+        cv2.line(image, cand1, cand2, (255, 0, 0), 5)
+        cv2.imwrite('pathfinding.png', image)
+
         cand1 = _convert_pix_offset_to_position(drone_position, drone_angle, cand1)
         cand2 = _convert_pix_offset_to_position(drone_position, drone_angle, cand2)
         future_angle = _get_angle(tuple(cand1), tuple(cand2))
@@ -176,8 +184,13 @@ def _get_next_point(
         return cand1, cand2, future_angle
     else:
         angle = _get_angle(IMG_CENTER, cand1)
-        print('-=-=-= drone angle:', drone_angle)
+        print('-=-=-= points:', IMG_CENTER, cand1, cand2)
         print('-=-=-= image angle:', angle)
+        print('-=-=-= drone angle:', drone_angle)
+
+        cv2.line(image, IMG_CENTER, cand1, (255, 0, 0), 5)
+        cv2.imwrite('pathfinding.png', image)
+
         cand1 = _convert_pix_offset_to_position(drone_position, drone_angle, cand1)
         angle = _get_angle(drone_position, cand1)
         print('-=-=-= real angle:', angle)
