@@ -94,7 +94,7 @@ def _get_angle(
     point2: tuple[float, float]
 ) -> float:
     vector = point2[0] - point1[0], point2[1] - point1[1]
-    return -math.degrees(math.atan2(vector[1], vector[0])) + 90
+    return math.degrees(math.atan2(vector[0], vector[1])) + 90
 
 
 def _get_line(
@@ -103,6 +103,7 @@ def _get_line(
 
     binary = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     binary = 255 - binary
+    binary = binary.T
     _, binary = cv2.threshold(binary, 254, 255, cv2.THRESH_BINARY)
 
     kernel = np.ones((6, 6), np.uint8)
@@ -127,7 +128,7 @@ def _filter_points(
     for p in points[1:]:
         if np.linalg.norm(p - filtered[-1]) >= speed:
             filtered.append(p)
-    filtered = [(y, x) for y, x in filtered if y < IMG_SIZE[1] / 2]
+    filtered = [(x, y) for x, y in filtered if y < IMG_SIZE[1] / 2]
 
     return np.array(filtered)
 
