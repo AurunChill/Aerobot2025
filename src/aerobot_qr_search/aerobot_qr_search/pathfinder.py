@@ -22,6 +22,14 @@ class SafePolygonPlanner:
         self.default_safe_polygon = self._make_safe_polygon(default_margin)
         self.voronoi_graph = None
         self.voronoi_lines = None
+
+    @staticmethod
+    def _get_coords(point_like) -> Tuple[float, float]:
+        """Converts a shapely Point or a tuple/list to a tuple of coordinates."""
+        if isinstance(point_like, Point):
+            return (point_like.x, point_like.y)
+        # Assume it's already a tuple or list of coordinates
+        return point_like
     
     def _make_safe_polygon(self, margin: float) -> Polygon:
         safe = self.room_polygon.buffer(-margin)
@@ -139,12 +147,14 @@ class SafePolygonPlanner:
         if len(graph.nodes) == 0:
             return None
         
+        point_coords = self._get_coords(point)
+        
         min_dist = float('inf')
         nearest_node = None
         
         for node, data in graph.nodes(data=True):
             pos = data['pos']
-            dist = math.hypot(pos[0] - point[0], pos[1] - point[1])
+            dist = math.hypot(pos[0] - point_coords[0], pos[1] - point_coords[1])
             if dist < min_dist:
                 min_dist = dist
                 nearest_node = node
@@ -161,6 +171,9 @@ class SafePolygonPlanner:
         
         Returns LineString following the skeleton from start to goal.
         """
+        start_coords = self._get_coords(start)
+        goal_coords = self._get_coords(goal)
+
         # Get safe polygon
         if distance_from_wall is None:
             safe_poly = self.default_safe_polygon
@@ -179,22 +192,22 @@ class SafePolygonPlanner:
         
         # If graph is empty, return direct path
         if len(skeleton_graph.nodes) == 0:
-            return LineString([start, goal])
+            return LineString([start_coords, goal_coords])
         
         # Find nearest skeleton nodes to start and goal
-        start_node = self._find_nearest_skeleton_node(skeleton_graph, start)
-        goal_node = self._find_nearest_skeleton_node(skeleton_graph, goal)
+        start_node = self._find_nearest_skeleton_node(skeleton_graph, start_coords)
+        goal_node = self._find_nearest_skeleton_node(skeleton_graph, goal_coords)
         
         if start_node is None or goal_node is None:
-            return LineString([start, goal])
+            return LineString([start_coords, goal_coords])
         
         # Build complete path
-        coords = [start]
+        coords = [start_coords]
         
         # Add path to skeleton entry point if needed
         start_skeleton_pos = skeleton_graph.nodes[start_node]['pos']
-        if math.hypot(start_skeleton_pos[0] - start[0], 
-                     start_skeleton_pos[1] - start[1]) > tol:
+        if math.hypot(start_skeleton_pos[0] - start_coords[0], 
+                     start_skeleton_pos[1] - start_coords[1]) > tol:
             coords.append(start_skeleton_pos)
         
         # Find path through skeleton if start and goal nodes are different
@@ -221,10 +234,10 @@ class SafePolygonPlanner:
         # Add path from skeleton exit point to goal if needed
         if len(coords) > 0:
             last_point = coords[-1]
-            if math.hypot(goal[0] - last_point[0], goal[1] - last_point[1]) > tol:
-                coords.append(goal)
+            if math.hypot(goal_coords[0] - last_point[0], goal_coords[1] - last_point[1]) > tol:
+                coords.append(goal_coords)
         else:
-            coords.append(goal)
+            coords.append(goal_coords)
         
         # Remove consecutive duplicates
         final_coords = []
@@ -235,7 +248,7 @@ class SafePolygonPlanner:
                 prev = c
         
         if len(final_coords) < 2:
-            return LineString([start, goal])
+            return LineString([start_coords, goal_coords])
         
         # Smooth the path by removing unnecessary intermediate points
         smoothed = self._smooth_path(final_coords, safe_poly)

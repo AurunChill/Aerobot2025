@@ -2,7 +2,8 @@
 
 import math
 
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Polygon
+from   shapely.affinity import translate, rotate
 
 from aerobot_qr_search.mavros_lidar import Gap
 
@@ -119,3 +120,36 @@ class GlobalLocal:
             start_idx=gap.start_idx,
             end_idx=gap.end_idx
         )
+
+
+    @staticmethod
+    def poly_to_global(
+        local_poly: Polygon, 
+        origin_x: float, 
+        origin_y: float, 
+        yaw_deg: float,
+        yaw_system: str = 'NED'
+    ) -> Polygon:
+        """
+        Converts a polygon from a local coordinate frame to the global frame.
+
+        Args:
+            local_poly (Polygon): The polygon in the local frame (relative to the drone).
+            origin_x (float): The drone's global X coordinate.
+            origin_y (float): The drone's global Y coordinate.
+            yaw_deg (float): The drone's yaw in degrees.
+            yaw_system (str): The yaw convention, 'enu' or 'ned'
+
+        Returns:
+            Polygon: The polygon in the global coordinate frame.
+        """
+        # If yaw is 'enu' (0 degrees = East), no conversion is needed.
+        # If yaw is 'ned' style (0 degrees = North), we convert it.
+        rotation_angle = yaw_deg
+        if yaw_system.lower() != 'enu':
+            rotation_angle = 90.0 - yaw_deg
+
+        rotated_poly = rotate(local_poly, rotation_angle, origin=(0, 0), use_radians=False)
+        global_poly = translate(rotated_poly, xoff=origin_x, yoff=origin_y)
+
+        return global_poly

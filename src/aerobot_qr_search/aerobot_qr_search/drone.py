@@ -17,8 +17,8 @@ from aerobot_qr_search.visualizer import Visualizer
 class Drone:
     MAX_HORIZONTAL_SPEED = 20.0 # m/s
     MAX_VERTICAL_SPEED = 12.0 # m/s
-    SAFE_HORIZONTAL_SPEED = 2.0 # m/s
-    SAFE_VERTICAL_SPEED = 2.0 # m/s
+    SAFE_HORIZONTAL_SPEED = 2.5 # m/s
+    SAFE_VERTICAL_SPEED = 2.5 # m/s
 
     SLOW_DOWN_YAW_ANGLE = 45
     HEIGHT_ERROR_DIST = 1.0 

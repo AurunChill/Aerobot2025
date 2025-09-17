@@ -661,6 +661,7 @@ class Lidar(MavrosSensor):
         path = self.boustrophedon_path(
             room_polygon, b_step,
             safety_margin=distance_from_wall,
+            corridor_margin=distance_from_wall, 
             corner_radius=0.3
         )
 
