@@ -261,35 +261,47 @@ class QrMiss(Mission):
             self._state_timer = time()
 
     def _process_gap_scan(self):
-        """Scan at the current gap for QR codes.
+            """
+            Scan at the current gap for QR codes, then re-verify gap position and cross.
+            """
+            qr_data_at_gap = self._find_gap_qr()
 
-        - If the expected QR is found, plan a reactive path through the gap.
-        - If an unexpected QR is found, skip the gap and move to the next one.
-        """
-        qr_data_at_gap = self._find_gap_qr()
-
-        if qr_data_at_gap is None:
-            return
-
-        if qr_data_at_gap == self.qr_bottom_value:
-            self.logger.warning(f"Correct QR found for gap #{self.gap_idx}. Engaging reactive flight mode.")
+            if qr_data_at_gap is None:
+                return
 
             gap = self.room_gaps[self.gap_idx]
+
+            if qr_data_at_gap != self.qr_bottom_value:
+                gap.checked = True
+                self.logger.warning(f"Incorrect QR at gap #{self.gap_idx}: found '{qr_data_at_gap}', expected '{self.qr_bottom_value}'. Moving on.")
+                self._move_to_next_gap()
+                return
+
+            self.logger.warning(f"Correct QR found for gap #{self.gap_idx}. Re-localizing gap before crossing.")
+            gap.checked = True
+            
             position = self.drone.info_sens.position
+            yaw = self.drone.info_sens.get_yaw()
+            _, _, fresh_gaps, _, _ = self.drone.lidar.get_room_data()
 
-            _, _, gaps, _, _ = self.drone.lidar.get_room_data()
-            for g in gaps:
-                gg = GlobalLocal.gap_to_global(g, position.x, position.y, self.drone.info_sens.get_yaw())
-                if gg.in_range(other=gap, radius=0.5):
-                    gap = gg
-                    self.logger.info(f"Gap #{self.gap_idx} updated from {self.room_gaps[self.gap_idx].center} to {gap.center}")
+            updated_gap = gap 
+            for g in fresh_gaps:
+                global_gap = GlobalLocal.gap_to_global(g, position.x, position.y, yaw)
+                if global_gap.in_range(other=gap, radius=1.0): 
+                    updated_gap = global_gap
+                    self.logger.info(f"Gap #{self.gap_idx} position updated from {gap.center} to {updated_gap.center}")
+                    self.room_gaps[self.gap_idx] = updated_gap 
                     break
-            self.drone.path = Point(gap.center[0], gap.center[1])
-
+                    
+            # point1, point2 = updated_gap.find_approach_points(self.GAP_APPROACH_DIST)
+            
+            drone_pos = (position.x, position.y)
+            # farther_p = point2 if Utils.dist(point1, drone_pos) < Utils.dist(point2, drone_pos) else point1
+            
+            x, y = updated_gap.center
+            self.drone.path = Point(x, y)
+            
             self.state = States.GAP_THROUGH_CENTER
-        else:
-            self.logger.warning(f"Incorrect QR at gap #{self.gap_idx}: found '{qr_data_at_gap}', expected '{self.qr_bottom_value}'. Moving on.")
-            self._move_to_next_gap()
     
     def _process_gap_through_center(self):
         """Navigate through a detected gap using reactive control."""
