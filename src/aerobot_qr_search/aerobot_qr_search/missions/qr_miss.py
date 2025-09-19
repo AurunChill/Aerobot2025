@@ -34,8 +34,8 @@ class QrMiss(Mission):
 
     FLIGHT_HEIGHT = 2
 
-    SCAN_DISTANCE_FROM_WALL = 1.25
-    SCAN_STEP = 0.8
+    SCAN_DISTANCE_FROM_WALL = 1.35
+    SCAN_STEP = 0.9
 
     GAP_INTERSECT_RADIUS = 1.75
     GAP_APPROACH_DIST = 1.75
@@ -166,7 +166,10 @@ class QrMiss(Mission):
         self.scan_position = self.drone.info_sens.position
         self.scan_yaw = self.drone.info_sens.get_yaw()
 
-        scan_data = self._define_short()
+        scan_data = self.drone.lidar.get_room_data(
+            distance_from_wall=self.SCAN_DISTANCE_FROM_WALL,
+            b_step=self.SCAN_STEP
+        )
         ranges, angles, gaps, room_polygon, path = scan_data
 
         if self.drone.visualizer:
@@ -339,7 +342,10 @@ class QrMiss(Mission):
             self.scan_yaw = self.drone.info_sens.get_yaw()
 
             try:
-                scan_data = self._define_short()
+                scan_data = self.drone.lidar.get_room_data(
+                    distance_from_wall=self.SCAN_DISTANCE_FROM_WALL,
+                    b_step=self.SCAN_STEP
+                )
                 ranges, angles, gaps, room_polygon, path = scan_data
                 if self.drone.visualizer:
                     self.drone.visualizer.update_lidar(ranges, angles, gaps, room_polygon, path)
@@ -674,47 +680,6 @@ class QrMiss(Mission):
         if not qr_data or qr_data == '':
             return None
         return qr_data
-
-    def _define_short(self) -> tuple:
-        """
-        Selects the shortest and simplest scan direction.
-
-        - Rotates lidar at ±0°, ±45°, ±90° relative to scan yaw.
-        - Chooses path with fewest turns; breaks ties by path length.
-
-        Returns:
-            tuple: Best lidar scan data (polygon, gaps, etc.).
-        """
-        init_angle = self.scan_yaw - self.drone.info_sens.get_yaw()
-        init_angle = (init_angle + 180) % 360 - 180
-        results = [self.drone.lidar.get_room_data(
-            distance_from_wall=self.SCAN_DISTANCE_FROM_WALL,
-            b_angle=angle,
-            b_step=self.SCAN_STEP
-        ) for angle in [
-            init_angle, init_angle + 45, init_angle + 90,
-            init_angle - 45, init_angle - 90
-        ]]
-
-        min_idx = -1
-        for i, data in enumerate(results):
-            if min_idx == -1:
-                min_idx = i
-            _, _, _, _, path = data
-            _, _, _, _, min_path = results[min_idx]
-
-            # Сравниваем по количеству поворотов (меньше = лучше)
-            path_turns = Utils.count_path_turns(path)
-            min_turns = Utils.count_path_turns(min_path)
-
-            if path_turns < min_turns:
-                min_idx = i
-            elif path_turns == min_turns:
-                # Если одинаковое количество поворотов - выбираем короче
-                if path.length < min_path.length:
-                    min_idx = i
-
-        return results[min_idx]
 
     def _move_to_next_gap(self):
         """

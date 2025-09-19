@@ -444,83 +444,151 @@ class Lidar(MavrosSensor):
         
         return poly
 
-    def boustrophedon_path(self, poly: Polygon, step: float, angle: float = 0.0,
-                           safety_margin: float = 1.0, corner_radius: float = 0.3) -> LineString:
-        """Generate boustrophedon coverage path inside polygon.
-
-        The generated path respects a safety margin and inserts safe corner
-        transitions when direct straight connections would leave the safe area.
+    def boustrophedon_path(self, poly: Polygon, step: float,
+                          safety_margin: float = 1.0,
+                          corridor_margin: float = 0.5,
+                          corner_radius: float = 0.3) -> LineString:
+        """
+        Generates a smart boustrophedon path that aligns with walls and enters
+        narrow corridors.
 
         Args:
-            poly (Polygon): The room polygon.
-            step (float): Sweep step between adjacent boustrophedon lines.
-            angle (float): Rotation angle (degrees) used to align sweeps.
-            safety_margin (float): Safety margin from walls (meters).
-            corner_radius (float): Corner safety radius (meters).
+            poly (Polygon): Room polygon.
+            step (float): Step between parallel lines of the path.
+            safety_margin (float): Safe distance from walls in wide zones (for turns).
+            corridor_margin (float): Distance from walls for path generation (allows entering narrow places).
+            corner_radius (float): Radius for smoothing corners.
 
         Returns:
-            LineString: Path made of connected line segments (may be empty).
+            LineString: Final path for the drone.
         """
-        safe_poly = poly.buffer(-safety_margin)
-        if safe_poly.is_empty:
-            print(f"Area too small for safety margin {safety_margin}m")
+        if poly.is_empty:
             return LineString()
 
-        corner_safe_poly = poly.buffer(-(safety_margin + corner_radius))
-        if corner_safe_poly.is_empty:
-            corner_safe_poly = safe_poly
+        # 1. Automatically determine the best angle based on the longest wall
+        angle = self._find_best_path_angle(poly)
 
-        rotated = rotate(safe_poly, -angle, origin='centroid', use_radians=False)
-        corner_rotated = rotate(corner_safe_poly, -angle, origin='centroid', use_radians=False)
-        minx, miny, maxx, maxy = rotated.bounds
+        # 2. Create two safety polygons:
+        coverage_poly = poly.buffer(-corridor_margin)
+        if coverage_poly.is_empty:
+            self.logger.warning(f"Room is too narrow even for corridor_margin={corridor_margin}m")
+            return LineString()
 
+        primary_safe_poly = poly.buffer(-safety_margin)
+
+        # 3. Rotate polygons to work in aligned coordinate system
+        rotated_coverage = rotate(coverage_poly, -angle, origin='centroid', use_radians=False)
+        # Rotate primary safety polygon for checking connections
+        rotated_primary = rotate(primary_safe_poly, -angle, origin='centroid', use_radians=False)
+
+        minx, miny, maxx, maxy = rotated_coverage.bounds
+        if maxy <= miny:
+            return LineString()
+
+        # 4. Generate Y-coordinates for path lines (with clipping to bounds)
+        y_coords = [miny]
+        current_y = miny + step
+        while current_y < maxy:
+            y_coords.append(current_y)
+            current_y += step
+        y_coords.append(maxy)
+        if len(y_coords) >= 2 and (y_coords[-1] - y_coords[-2]) < 0.5:
+            y_coords.pop(-2)  # Remove the second-to-last line if it's too close to the last one
+
+        # 5. Build the path
         path_points = []
-        y = miny + step / 2.0
         flip = False
         prev_end_point = None
 
-        while y <= maxy - step / 2.0:
+        for y in y_coords:
             line = LineString([(minx - 1, y), (maxx + 1, y)])
-            intersection = rotated.intersection(line)
+            intersection = rotated_coverage.intersection(line)
 
             if not intersection.is_empty:
+                coords = []
                 if isinstance(intersection, LineString):
                     coords = list(intersection.coords)
-                else:
+                elif hasattr(intersection, 'geoms'):
                     segments = [g for g in intersection.geoms if isinstance(g, LineString)]
+                    if not segments:
+                        continue
                     segments.sort(key=lambda s: s.bounds[0], reverse=flip)
-                    coords = []
                     for seg in segments:
                         coords.extend(list(seg.coords))
 
                 if flip and coords:
                     coords.reverse()
 
-                if prev_end_point and coords:
-                    start_point = coords[0]
-                    direct_line = LineString([prev_end_point, start_point])
-                    if not corner_rotated.contains(direct_line):
-                        corner_points = self._create_safe_corner(prev_end_point, start_point, corner_rotated, corner_radius)
-                        path_points.extend(corner_points)
-                    else:
-                        path_points.append(start_point)
-
                 if coords:
+                    start_point = coords[0]
+                    if prev_end_point:
+                        direct_line = LineString([prev_end_point, start_point])
+
+                        # 6. SMART CONNECTION LOGIC
+                        # If direct connection is safe (inside wide polygon), use it
+                        if not rotated_primary.is_empty and rotated_primary.contains(direct_line):
+                            path_points.append(start_point)
+                        else:
+                            # Otherwise, we enter/exit a narrow corridor.
+                            # Build a safe turn, oriented by corridor geometry.
+                            corner_points = self._create_safe_corner(
+                                prev_end_point, start_point, rotated_coverage, corner_radius
+                            )
+                            path_points.extend(corner_points)
+
+                    # Add points of the current line
                     if not path_points:
                         path_points.extend(coords)
                     else:
                         path_points.extend(coords[1:])
+
                     prev_end_point = coords[-1]
 
                 flip = not flip
 
-            y += step
-
         if len(path_points) > 1:
             path = LineString(path_points)
-            return rotate(path, angle, origin=safe_poly.centroid, use_radians=False)
+            # 7. Return the path in the original coordinate system
+            return rotate(path, angle, origin=coverage_poly.centroid, use_radians=False)
 
         return LineString()
+    
+    def _find_best_path_angle(self, poly: Polygon) -> float:
+        """
+        Analyzes the polygon and finds the angle of its longest dimension using
+        the minimum rotated rectangle. This is more robust than finding the
+        longest single segment.
+
+        Args:
+            poly (Polygon): Room polygon.
+
+        Returns:
+            float: Angle in degrees for the optimal boustrophedon path.
+        """
+        if poly.is_empty or not hasattr(poly, 'exterior') or len(poly.exterior.coords) < 4:
+            return 0.0
+
+        # Get the minimum rotated rectangle that encloses the polygon
+        mrr = poly.minimum_rotated_rectangle
+        
+        x, y = mrr.exterior.coords.xy
+        coords = list(zip(x, y))
+
+        # Calculate the squared lengths of the two perpendicular sides
+        edge_1_len_sq = (coords[1][0] - coords[0][0])**2 + (coords[1][1] - coords[0][1])**2
+        edge_2_len_sq = (coords[2][0] - coords[1][0])**2 + (coords[2][1] - coords[1][1])**2
+
+        # Determine which edge is longer and find its angle
+        if edge_1_len_sq > edge_2_len_sq:
+            p1 = coords[0]
+            p2 = coords[1]
+        else:
+            p1 = coords[1]
+            p2 = coords[2]
+            
+        # Compute the angle of the longest side
+        angle_rad = math.atan2(p2[1] - p1[1], p2[0] - p1[0])
+        return math.degrees(angle_rad)
 
     def _create_safe_corner(self, start: tuple, end: tuple, safe_poly: Polygon, radius: float) -> list:
         """Create intermediate points for a safe corner transition.
@@ -558,7 +626,7 @@ class Lidar(MavrosSensor):
 
     def get_room_data(self, 
         distance_from_wall: float = 1,
-        b_step: float = 0.8, b_angle: float = 0.0
+        b_step: float = 0.8
         ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString]:
         """Process the current scan and produce room geometry, path.
 
@@ -607,8 +675,9 @@ class Lidar(MavrosSensor):
 
         # build path
         path = self.boustrophedon_path(
-            room_polygon, b_step, b_angle,
+            room_polygon, b_step,
             safety_margin=distance_from_wall,
+            corridor_margin=distance_from_wall,
             corner_radius=0.3
         )
 

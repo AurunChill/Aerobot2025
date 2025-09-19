@@ -12,7 +12,7 @@ from   abc import ABC, abstractmethod
 import math
 from   typing import Optional
 
-from   geometry_msgs.msg import Vector3, Quaternion, PoseStamped
+from   geometry_msgs.msg import Vector3, Quaternion, PoseStamped, TwistStamped
 from   rclpy.node import Node
 from   rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 
@@ -141,3 +141,28 @@ class InfoSensor(MavrosSensor):
         """Store incoming PoseStamped message."""
         self.data = data
         # self.print_full_info()
+
+class VelocitySensor(MavrosSensor):
+    """Subscriber for local velocity (TwistStamped)."""
+
+    TOPIC = '/mavros/local_position/velocity_body'
+    msg_type = TwistStamped
+
+    def __init__(self, drone_name: str, node: Node) -> None:
+        super().__init__(drone_name=drone_name, node=node)
+    
+    @property
+    def linear_velocity(self) -> Vector3:
+        return self.data.twist.linear if self.data else Vector3()
+    
+    @property 
+    def angular_velocity(self) -> Vector3:
+        return self.data.twist.angular if self.data else Vector3()
+
+    @property
+    def horizontal_speed(self) -> float:
+        vel = self.linear_velocity
+        return math.sqrt(vel.x**2 + vel.y**2)
+
+    def subscribe_callback(self, data: TwistStamped) -> None:
+        self.data = data
