@@ -24,7 +24,11 @@ from   aerobot_qr_search.visualizer import Visualizer
 @dataclass
 class Gap:
     """Represents a detected gap (for example a doorway) from a LiDAR scan.
+    code Code
+    IGNORE_WHEN_COPYING_START
+    IGNORE_WHEN_COPYING_END
 
+        
     The gap is defined by two boundary points in XY and the corresponding
     start/end indices in the scan.
 
@@ -42,8 +46,6 @@ class Gap:
     y2: float
     start_idx: int
     end_idx: int
-    checked: bool = False
-    dist_to_drone: float = 0.0 
 
     @property
     def width(self) -> float:
@@ -131,10 +133,15 @@ class Gap:
         p2 = adjust_point_distance(i2_x, i2_y)
         return p1, p2
 
+  
 
 class Lidar(MavrosSensor):
     """LiDAR / LaserScan wrapper for gap detection and path planning.
+    code Code
+    IGNORE_WHEN_COPYING_START
+    IGNORE_WHEN_COPYING_END
 
+        
     The class subscribes to the LaserScan topic and provides methods to
     preprocess the scan, detect gaps, build a room polygon (with virtual
     walls across gaps), and generate boustrophedon or perimeter paths.
@@ -387,6 +394,24 @@ class Lidar(MavrosSensor):
         logf(f"[filtrate_gaps] Result: accepted {len(kept)} out of {len(gaps)} candidate gaps.")
         return kept
 
+    def filter_by_degree(self, degree: int) -> list:
+        """Return scan samples sampled per `degree` integer bins.
+
+        Args:
+            degree (int): Degree step (e.g. 10 returns one sample per 10°).
+
+        Returns:
+            list: Sampled (range, angle) tuples.
+        """
+        result = []
+        cur_int_deg = None
+        data = list(zip(self.get_ranges(), self.get_angles()))
+        for range_val, angle in data:
+            int_deg = int(math.degrees(angle))
+            if int_deg % degree == 0 and int_deg != cur_int_deg:
+                result.append((range_val, angle))
+                cur_int_deg = int(angle)
+        return result
 
     def create_room_polygon(self, ranges: list = None, angles: list = None) -> Polygon:
         """Build a polygon for the room from filtered LiDAR points.
@@ -429,9 +454,9 @@ class Lidar(MavrosSensor):
         return poly
 
     def boustrophedon_path(self, poly: Polygon, step: float,
-                          safety_margin: float = 1.0,
-                          corridor_margin: float = 0.5,
-                          corner_radius: float = 0.3) -> LineString:
+                        safety_margin: float = 1.0,
+                        corridor_margin: float = 0.5,
+                        corner_radius: float = 0.3) -> LineString:
         """
         Generates a smart boustrophedon path that aligns with walls and enters
         narrow corridors.
@@ -536,7 +561,7 @@ class Lidar(MavrosSensor):
             return rotate(path, angle, origin=coverage_poly.centroid, use_radians=False)
 
         return LineString()
-    
+
     def _find_best_path_angle(self, poly: Polygon) -> float:
         """
         Analyzes the polygon and finds the angle of its longest dimension using
@@ -608,38 +633,43 @@ class Lidar(MavrosSensor):
         corner_points.append(end)
         return corner_points
 
+    def define_pois(self, ranges: list[float], angles: list[float]) -> list[tuple[float, float]]:
+        points = []
+        sequence = []
+        for i in range(len(ranges)):
+            if ranges[i] >= self.get_range_max():
+                sequence.append(i)
+            elif sequence and ranges[i] < self.get_range_max():
+                if len(sequence) >= 5:
+                    ind = (sequence[0] + sequence[-1]) // 2
+                    r, a = ranges[ind], angles[ind]
+                    points.append((r * math.cos(a), r * math.sin(a)))
+                    sequence = []
+        if sequence:
+            ind = (sequence[0] + sequence[-1]) // 2
+            r, a = ranges[ind], angles[ind]
+            points.append((r * math.cos(a), r * math.sin(a)))
+        return points
+
     def get_room_data(self, 
         distance_from_wall: float = 1,
         b_step: float = 0.8,
-        ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString]:
+        ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString, list[tuple[float, float]]]:
         """Process the current scan and produce room geometry, path.
-
-        Изменено: вызывает filtrate_find_gaps (manhattan-подход) и затем filtrate_gaps
-        для отсева candidate gaps, которые не имеют стен около обоих концов.
         """
-        ranges = np.asarray(self.get_ranges())
+        ranges = np.asarray([r if r <= self.get_range_max() else self.get_range_max() for r in self.get_ranges()])
         angles = np.asarray(self.get_angles())
-        if ranges.shape != angles.shape:
-            n = min(len(ranges), len(angles))
-            ranges = ranges[:n]
-            angles = angles[:n]
-
-        finite_mask = np.isfinite(ranges)
-        if not finite_mask.all():
-            ranges = ranges[finite_mask].tolist()
-            angles = angles[finite_mask].tolist()
-        else:
-            ranges = ranges.tolist()
-            angles = angles.tolist()
 
         if len(ranges) == 0:
             gaps = []
-            room_polygon = LineString()
+            room_polygon = Polygon()
             path = LineString()
-            return ranges, angles, gaps, room_polygon, path
+            return ranges, angles, gaps, room_polygon, path, []
 
         # shift scan
         ranges, angles = self.get_shifted_to_min_data(ranges=ranges, angles=angles)
+
+        pois = self.define_pois(ranges, angles)
 
         # detect gaps (manhattan style via our filtrate_find_gaps)
         # note: we map original start_thresh param to gap_diff implicitly
@@ -670,7 +700,62 @@ class Lidar(MavrosSensor):
             self.visualizer.update_lidar(filtered_ranges, filtered_angles, kept_gaps, room_polygon, path)
 
         # Return the shifted raw ranges/angles, the kept_gaps, and geometry
-        return ranges, angles, kept_gaps, room_polygon, path
+        return ranges, angles, kept_gaps, room_polygon, path, pois
+
+
+    def get_view_gap(self, drone_yaw_enu: float, view_deg_enu: float, fov_deg: int = 90) -> Optional[Gap]:
+        """
+        Scans in a limited "Field of Interest" around a specific global angle
+        and returns the most prominent gap found. The drone's current yaw must be provided.
+
+        Args:
+            drone_yaw_enu (float): The current absolute yaw of the drone in ENU degrees.
+            view_deg_enu (float): The absolute ENU angle (in degrees) to look at.
+            fov_deg (int): The total field of view in degrees to scan (e.g., 90 means +/- 45°).
+
+        Returns:
+            Optional[Gap]: The widest Gap object found in the FoV, or None if no gap is found.
+        """
+        self.logger.info(f"Performing a focused scan at {view_deg_enu:.1f}° ENU with a {fov_deg}° FoV.")
+        
+        full_ranges = self.get_ranges()
+        full_angles_rad = self.get_angles()
+        
+        view_ranges = []
+        view_angles = []
+
+        half_fov = fov_deg / 2.0
+        for r, angle_rad in zip(full_ranges, full_angles_rad):
+            if not math.isfinite(r):
+                continue
+            
+            scan_point_deg_enu = (drone_yaw_enu + math.degrees(angle_rad) + 360) % 360
+            
+            angle_diff = abs(scan_point_deg_enu - view_deg_enu)
+            if angle_diff > 180:
+                angle_diff = 360 - angle_diff
+            
+            if angle_diff <= half_fov:
+                view_ranges.append(r)
+                view_angles.append(angle_rad)
+        
+        if len(view_ranges) < 10:
+            self.logger.warning("Not enough LiDAR points in the focused view to detect a gap.")
+            return None
+
+        filtered_r, filtered_a, candidate_gaps = self.filtrate_find_gaps(
+            ranges=view_ranges, angles=view_angles
+        )
+        final_gaps = self.filtrate_gaps(filtered_r, filtered_a, candidate_gaps)
+
+        if not final_gaps:
+            self.logger.warning("No gaps found in the focused view.")
+            return None
+
+        best_gap = max(final_gaps, key=lambda g: g.width)
+        self.logger.info(f"Focused scan found a gap with width {best_gap.width:.2f}m.")
+        
+        return best_gap
 
     def print_full_info(self) -> None:
         """Log a readable dump of the latest LiDAR metadata and stats."""
@@ -695,3 +780,5 @@ class Lidar(MavrosSensor):
     def subscribe_callback(self, data: LaserScan) -> None:
         """Store the most recent LaserScan message."""
         self.data = data
+
+    
