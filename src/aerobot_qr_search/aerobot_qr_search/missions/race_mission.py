@@ -41,8 +41,8 @@ class RaceMission(Mission):
                     self._find_path()
             case 'follow':
                 self.drone.abs_rotate_to(self.path_angle)
-                # if self.drone.at_end:
-                #     self._find_path()
+                if self.drone.at_end:
+                    self._find_path()
         self.drone.update_navigation()
 
     def _find_path(self):
@@ -74,7 +74,7 @@ def _convert_pix_offset_to_position(
     coords_on_img: tuple[int, int],
 ) -> tuple[float, float, float]:
     drone_on_img = IMG_SIZE[0] / 2, IMG_SIZE[1] / 2
-    angle = np.deg2rad(drone_angle - 90)
+    angle = np.deg2rad(drone_angle - 180)
     dx, dy = coords_on_img[0] - drone_on_img[0], coords_on_img[1] - drone_on_img[1]
     scale_dx = 2 * drone_position[2] * np.tan(CAM_ANGLE[0] / 2) / IMG_SIZE[0] * dx
     scale_dy = 2 * drone_position[2] * np.tan(CAM_ANGLE[1] / 2) / IMG_SIZE[1] * dy
@@ -94,7 +94,7 @@ def _get_angle(
     point2: tuple[float, float]
 ) -> float:
     vector = point2[0] - point1[0], point2[1] - point1[1]
-    return math.degrees(math.atan2(vector[0], vector[1])) + 90
+    return -math.degrees(math.atan2(vector[0], vector[1])) + 180
 
 
 def _get_line(
@@ -118,17 +118,21 @@ def _get_line(
 
 def _filter_points(
     points,
-    speed: float,
+    speed: float | None = None,
 ) -> np.ndarray:
     if len(points) == 0:
         return []
 
-    filtered = [points[0]]
+    filtered = points
+
+    if speed is None:
+        filtered = [(x, y) for x, y in filtered if y < IMG_CENTER[1]]
+        return np.array(filtered)
 
     for p in points[1:]:
         if np.linalg.norm(p - filtered[-1]) >= speed:
             filtered.append(p)
-    filtered = [(x, y) for x, y in filtered if y < IMG_SIZE[1] / 2]
+    filtered = [(y, x) for y, x in filtered if y > IMG_CENTER[1]]
 
     return np.array(filtered)
 
@@ -139,8 +143,7 @@ def _choose_points(
     if len(points) == 0:
       return None, None
 
-    center = np.array((IMG_SIZE[0]/2, IMG_SIZE[1]/2))
-    distances = np.linalg.norm(points - center, axis=1)
+    distances = np.linalg.norm(points - IMG_CENTER, axis=1)
     idx_sorted = np.argsort(distances)
 
     point1 = tuple(points[idx_sorted[0]]) if len(points) > 0 else None
@@ -161,6 +164,7 @@ def _get_next_point(
         cv2.circle(image, point, 5, (0,255, 255), -1)
 
     if drone_position[2] < 1.5: # подсчитать когда будут ирл данные
+        points = _filter_points(points)
         cand1, cand2 = points[0], None
     else:
         points = _filter_points(points, speed_on_img)
@@ -170,8 +174,6 @@ def _get_next_point(
         cand1 = np.array(cand1)
         cand2 = np.array(cand2)
         image_angle = _get_angle(tuple(cand1), tuple(cand2))
-        print('-=-=-= points:', IMG_CENTER, cand1, cand2)
-        print('-=-=-= image angle:', image_angle)
 
         cv2.line(image, IMG_CENTER, cand1, (255, 0, 0), 5)
         cv2.line(image, cand1, cand2, (255, 0, 0), 5)
@@ -180,19 +182,13 @@ def _get_next_point(
         cand1 = _convert_pix_offset_to_position(drone_position, drone_angle, cand1)
         cand2 = _convert_pix_offset_to_position(drone_position, drone_angle, cand2)
         future_angle = _get_angle(tuple(cand1), tuple(cand2))
-        print('-=-=-= real angle:', future_angle)
 
-        return cand1, cand2, future_angle
+        return cand1, cand2, drone_angle + image_angle
     else:
-        angle = _get_angle(IMG_CENTER, cand1)
-        print('-=-=-= points:', IMG_CENTER, cand1, cand2)
-        print('-=-=-= image angle:', angle)
-        print('-=-=-= drone angle:', drone_angle)
+        image_angle = _get_angle(IMG_CENTER, cand1)
 
         cv2.line(image, IMG_CENTER, cand1, (255, 0, 0), 5)
         cv2.imwrite('pathfinding.png', image)
 
         cand1 = _convert_pix_offset_to_position(drone_position, drone_angle, cand1)
-        angle = _get_angle(drone_position, cand1)
-        print('-=-=-= real angle:', angle)
-        return cand1, None, angle
+        return cand1, None, drone_angle + image_angle
