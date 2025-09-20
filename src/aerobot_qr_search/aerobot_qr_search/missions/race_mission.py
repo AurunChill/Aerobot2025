@@ -175,10 +175,6 @@ def _get_next_point(
         cand2 = np.array(cand2)
         image_angle = _get_angle(tuple(cand1), tuple(cand2))
 
-        cv2.line(image, IMG_CENTER, cand1, (255, 0, 0), 5)
-        cv2.line(image, cand1, cand2, (255, 0, 0), 5)
-        cv2.imwrite('pathfinding.png', image)
-
         cand1 = _convert_pix_offset_to_position(drone_position, drone_angle, cand1)
         cand2 = _convert_pix_offset_to_position(drone_position, drone_angle, cand2)
         future_angle = _get_angle(tuple(cand1), tuple(cand2))
@@ -186,9 +182,5 @@ def _get_next_point(
         return cand1, cand2, drone_angle + image_angle
     else:
         image_angle = _get_angle(IMG_CENTER, cand1)
-
-        cv2.line(image, IMG_CENTER, cand1, (255, 0, 0), 5)
-        cv2.imwrite('pathfinding.png', image)
-
         cand1 = _convert_pix_offset_to_position(drone_position, drone_angle, cand1)
         return cand1, None, drone_angle + image_angle
