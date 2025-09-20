@@ -21,6 +21,7 @@ class RaceMission(Mission):
     def __init__(self, drone: Drone):
         super().__init__(name='Race mission', drone=drone)
         self.status = 'takeoff'
+        self.drone_speed = 1
 
     def on_mission_start(self):
         self.drone.height = self.HEIGHT
@@ -38,11 +39,10 @@ class RaceMission(Mission):
                 if self.drone.at_height and self.drone.stable:
                     self.logger.info('new status: find_path')
                     self.status = 'follow'
-                    self._find_path()
+                    self.drone.node.create_timer(1, self._find_path)
             case 'follow':
                 self.drone.abs_rotate_to(self.path_angle)
-                if self.drone.at_end:
-                    self._find_path()
+                self.drone.move_forward(self.drone_speed)
         self.drone.update_navigation()
 
     def _find_path(self):
@@ -52,19 +52,10 @@ class RaceMission(Mission):
 
         p1, p2, angle = _get_next_point(camera_down_img, drone_pos, drone_angle)
 
-        path = _make_path(drone_pos, p1, p2)
-        if path is not None:
-            self.drone.path = path
         if angle is not None:
             self.path_angle = angle
 
         self.logger.info(f'path: {self.drone.path} angle: {self.drone.info_sens.get_yaw():.2f}/{self.path_angle:.2f}')
-
-
-def _make_path(*points) -> LineString | None:
-    if any(points):
-        return LineString([Point(*p) for p in points if p])
-    return None
 
 
 # =============== path finding ===============
@@ -160,9 +151,6 @@ def _get_next_point(
     speed_on_img = IMG_SIZE[0] / (2 * np.tan((CAM_ANGLE[0] + CAM_ANGLE[1]) / 2)) * 0.5 / drone_position[2]
 
     points = _get_line(image)
-    for point in points:
-        cv2.circle(image, point, 5, (0,255, 255), -1)
-
     if drone_position[2] < 1.5: # подсчитать когда будут ирл данные
         points = _filter_points(points)
         cand1, cand2 = points[0], None
