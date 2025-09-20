@@ -349,26 +349,26 @@ class CameraQR(MavrosSensor):
         if cv_image is None:
             return
 
-        if self.enhance_search or self.multidetect:
-            detections = self.detect_qr_enhanced(cv_image)
-            self.last_detections = detections
-            if detections:
-                d, pts, _ = detections[0]
-                self.last_qr_data = (d, pts.tolist() if pts is not None else None)
-            else:
-                self.last_qr_data = None
-        else:
-            qr_detection = self.detect_qr(cv_image, apply_filters=False)
-            if qr_detection and qr_detection[0]:
-                self.last_qr_data = qr_detection
-                data_val, pts = qr_detection
-                if data_val and pts:
-                    pts_array = np.array(pts)
-                    offset = self.calculate_offset(pts_array, cv_image.shape[1], cv_image.shape[0])
-                    self.last_detections = [(data_val, pts_array, offset)]
-            else:
-                self.last_qr_data = None
-                self.last_detections = []
+        # if self.enhance_search or self.multidetect:
+        #     detections = self.detect_qr_enhanced(cv_image)
+        #     self.last_detections = detections
+        #     if detections:
+        #         d, pts, _ = detections[0]
+        #         self.last_qr_data = (d, pts.tolist() if pts is not None else None)
+        #     else:
+        #         self.last_qr_data = None
+        # else:
+        #     qr_detection = self.detect_qr(cv_image, apply_filters=False)
+        #     if qr_detection and qr_detection[0]:
+        #         self.last_qr_data = qr_detection
+        #         data_val, pts = qr_detection
+        #         if data_val and pts:
+        #             pts_array = np.array(pts)
+        #             offset = self.calculate_offset(pts_array, cv_image.shape[1], cv_image.shape[0])
+        #             self.last_detections = [(data_val, pts_array, offset)]
+        #     else:
+        #         self.last_qr_data = None
+        #         self.last_detections = []
 
         if self.visualizer:
             self.visualizer.update_camera(cv_image, self.last_detections)
@@ -512,26 +512,26 @@ class CameraQRDown(CameraQR):
         if cv_image is None:
             return
 
-        if self.enhance_search or self.multidetect:
-            detections = self.detect_qr_enhanced(cv_image)
-            self.last_detections = detections
-            if detections:
-                d, pts, _ = detections[0]
-                self.last_qr_data = (d, pts.tolist() if pts is not None else None)
-            else:
-                self.last_qr_data = None
-        else:
-            qr_detection = self.detect_qr(cv_image, apply_filters=False)
-            if qr_detection and qr_detection[0]:
-                self.last_qr_data = qr_detection
-                data_val, pts = qr_detection
-                if data_val and pts:
-                    pts_array = np.array(pts)
-                    offset = self.calculate_offset(pts_array, cv_image.shape[1], cv_image.shape[0])
-                    self.last_detections = [(data_val, pts_array, offset)]
-            else:
-                self.last_qr_data = None
-                self.last_detections = []
+        # if self.enhance_search or self.multidetect:
+        #     detections = self.detect_qr_enhanced(cv_image)
+        #     self.last_detections = detections
+        #     if detections:
+        #         d, pts, _ = detections[0]
+        #         self.last_qr_data = (d, pts.tolist() if pts is not None else None)
+        #     else:
+        #         self.last_qr_data = None
+        # else:
+        #     qr_detection = self.detect_qr(cv_image, apply_filters=False)
+        #     if qr_detection and qr_detection[0]:
+        #         self.last_qr_data = qr_detection
+        #         data_val, pts = qr_detection
+        #         if data_val and pts:
+        #             pts_array = np.array(pts)
+        #             offset = self.calculate_offset(pts_array, cv_image.shape[1], cv_image.shape[0])
+        #             self.last_detections = [(data_val, pts_array, offset)]
+        #     else:
+        #         self.last_qr_data = None
+        #         self.last_detections = []
 
         if self.visualizer:
             # Use dedicated bottom-camera visualizer entry

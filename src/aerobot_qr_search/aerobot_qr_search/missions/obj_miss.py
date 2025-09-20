@@ -14,6 +14,7 @@ from   aerobot_qr_search.mavros_lidar import Gap
 from   aerobot_qr_search.missions.missions import Mission
 from   aerobot_qr_search.global_local import GlobalLocal
 from   aerobot_qr_search.pathfinder import SafePolygonPlanner
+from   aerobot_qr_search.detector import YOLOShapeDetector
 
 class Room:
     def __init__(self,
@@ -136,6 +137,10 @@ class ObjMiss(Mission):
         self.is_landing_run = False
 
         self.mission_completed = False
+
+        self.detector = YOLOShapeDetector(logger=self.logger)
+
+        self._obj_detection_timer = self.drone.node.create_timer(0.5, self._process_obj_detection)
         self._state_timer = time()
 
     @override
@@ -173,6 +178,22 @@ class ObjMiss(Mission):
             self.logger.info(f'Current state: {self.state}. Position: ({round(pos.x, 2)}, {round(pos.y, 2)}, {round(pos.z, 2)})')
             self._state_timer = time()
 
+    
+    def _process_obj_detection(self):
+        image = self.drone.camera_down.get_cv_image()
+        if image is None:
+            return
+        
+        position = self.drone.info_sens.position
+        roll, pitch = self.drone.info_sens.roll, self.drone.info_sens.pitch
+        self.detector.hfov = self.drone.camera_down.hfov
+        self.detector.vfov = self.drone.camera_down.vfov
+        if self.detector.process_image(
+            cv_image=image, drone_position=(position.x, position.y, position.z),
+            drone_roll=roll, drone_pitch=pitch,
+            altitude=position.z
+        ): self.logger.warning(f'Object detected!')
+
     def _process_takeoff(self):
         if self.drone.at_height and self.drone.stable:
             self.state = States.SCAN
@@ -203,7 +224,7 @@ class ObjMiss(Mission):
         if self.drone.visualizer:
             self.drone.visualizer.update_lidar(
                 r, a, self.rg.current_room.gaps, self.rg.current_room.full_poly, 
-                path, self.rg.current_room.pois
+                path
             )
 
         if not path.is_empty:

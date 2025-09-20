@@ -657,8 +657,8 @@ class Lidar(MavrosSensor):
         ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString, list[tuple[float, float]]]:
         """Process the current scan and produce room geometry, path.
         """
-        ranges = np.asarray([r if r <= self.get_range_max() else self.get_range_max() for r in self.get_ranges()])
-        angles = np.asarray(self.get_angles())
+        ranges = [r if r <= self.get_range_max() else self.get_range_max() for r in self.get_ranges()]
+        angles = self.get_angles()
 
         if len(ranges) == 0:
             gaps = []
