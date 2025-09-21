@@ -9,7 +9,7 @@ import numpy as np
 class YOLOShapeDetector:
 
     def __init__(self, 
-        model_path='/home/aurun/Firmware2/src/aerobot_qr_search/yolo12n_simv1_best.onnx', 
+        model_path='/home/aurun/Firmware2/src/aerobot_qr_search/yolo12n.onnx', 
         save_dir='/home/aurun/Firmware2/src/aerobot_qr_search/task2_data/',
         conf_threshold=0.5, nms_threshold=0.4, hfov=69.0, vfov=42.0,
         logger=None
@@ -28,17 +28,33 @@ class YOLOShapeDetector:
         self.nms_threshold = nms_threshold
         
         self.class_names = {
-            0: 'blue_circle',
-            1: 'green_circle', 
-            2: 'green_square',
-            3: 'red_triangle'
+            0: 'sph_blue',
+            1: 'sph_green', 
+            2: 'sph_red',
+            3: 'sph_yellow',
+            4: 'sqr_blue',
+            5: 'sqr_green',
+            6: 'sqr_red',
+            7: 'sqr_yellow',
+            8: 'tri_blue',
+            9: 'tri_green',
+            10: 'tri_red',
+            11: 'tri_yellow'
         }
         
         self.color_shape_map = {
-            'blue_circle': ('Синий', 'Круг'),
-            'green_circle': ('Зеленый', 'Круг'),
-            'green_square': ('Зеленый', 'Квадрат'),
-            'red_triangle': ('Красный', 'Треугольник')
+            'sph_blue': ('Синий', 'Круг'),
+            'sph_green': ('Зеленый', 'Круг'),
+            'sph_red': ('Красный', 'Круг'),
+            'sph_yellow': ('Желтый', 'Круг'),
+            'sqr_blue': ('Синий', 'Квадрат'),
+            'sqr_green': ('Зеленый', 'Квадрат'),
+            'sqr_red': ('Красный', 'Квадрат'),
+            'sqr_yellow': ('Желтый', 'Квадрат'),
+            'tri_blue': ('Синий', 'Треугольник'),
+            'tri_green': ('Зеленый', 'Треугольник'),
+            'tri_red': ('Красный', 'Треугольник'),
+            'tri_yellow': ('Желтый', 'Треугольник')
         }
         
         self.hfov = hfov
@@ -87,8 +103,8 @@ class YOLOShapeDetector:
             # First 4 elements are bbox coordinates
             cx, cy, w, h = prediction[:4]
             
-            # Next 4 elements are scores for 4 classes
-            class_scores = prediction[4:8]  # only 4 classes, not 80
+            # Next 4 elements are scores for 12 classes
+            class_scores = prediction[4:16]
             
             # Find the class with the maximum score
             max_score = np.max(class_scores)
@@ -271,145 +287,3 @@ class YOLOShapeDetector:
             print(f"Detection saved: {filepath}")
         else:
             print(f"Error saving: {filepath}")
-
-
-from ultralytics import YOLO
-
-
-def test_yolo12_model():
-    """Тестирование модели yolo12n_simv1_best.pt"""
-    
-    # Пути
-    base_dir = Path('/home/aurun/Firmware2/src/aerobot_qr_search')
-    model_path = base_dir / 'yolo12n_simv1_best.pt'
-    test_dir = base_dir / 'test_screens'
-    results_dir = base_dir / 'yolo12_test_results'
-    
-    # Проверяем файлы
-    if not model_path.exists():
-        print(f"ОШИБКА: Модель не найдена - {model_path}")
-        return False
-    
-    if not test_dir.exists():
-        print(f"ОШИБКА: Папка test_screens не найдена - {test_dir}")
-        return False
-    
-    # Создаем папку результатов
-    results_dir.mkdir(exist_ok=True)
-    
-    print("="*50)
-    print("ТЕСТ МОДЕЛИ yolo12n_simv1_best.pt")
-    print("="*50)
-    
-    # Загружаем модель
-    try:
-        model = YOLO(str(model_path))
-        print("✓ Модель загружена успешно")
-    except Exception as e:
-        print(f"ОШИБКА загрузки модели: {e}")
-        return False
-    
-    # Классы
-    class_names = {
-        0: 'sph_blue',
-        1: 'sph_green', 
-        2: 'sph_red',
-        3: 'sph_yellow',
-        4: 'sqr_blue',
-        5: 'sqr_green',
-        6: 'sqr_red',
-        7: 'sqr_yellow',
-        8: 'tri_blue',
-        9: 'tri_green',
-        10: 'tri_red',
-        11: 'tri_yellow',
-    }
-    
-    # Ищем изображения
-    image_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff'}
-    test_images = [f for f in test_dir.iterdir() 
-                   if f.is_file() and f.suffix.lower() in image_extensions]
-    
-    if not test_images:
-        print(f"ОШИБКА: Изображения не найдены в {test_dir}")
-        return False
-    
-    print(f"✓ Найдено {len(test_images)} изображений")
-    print("-"*50)
-    
-    # Тестируем каждое изображение
-    total_detections = 0
-    
-    for i, img_path in enumerate(test_images):
-        print(f"\n[{i+1}/{len(test_images)}] {img_path.name}")
-        
-        # Загружаем изображение
-        cv_image = cv2.imread(str(img_path))
-        if cv_image is None:
-            print("  ОШИБКА: не удалось загрузить")
-            continue
-        
-        print(f"  Размер: {cv_image.shape[1]}x{cv_image.shape[0]}")
-        
-        try:
-            # Детекция с низким порогом
-            results = model(cv_image, conf=0.2, verbose=False)
-            
-            if results and len(results) > 0:
-                result = results[0]
-                
-                if result.boxes is not None and len(result.boxes) > 0:
-                    boxes = result.boxes.xyxy.cpu().numpy()
-                    scores = result.boxes.conf.cpu().numpy()
-                    class_ids = result.boxes.cls.cpu().numpy().astype(int)
-                    
-                    print(f"  ✓ Найдено: {len(boxes)} объектов")
-                    total_detections += 1
-                    
-                    # Выводим детекции
-                    for j, (box, score, class_id) in enumerate(zip(boxes, scores, class_ids)):
-                        class_name = class_names.get(class_id, f'class_{class_id}')
-                        x1, y1, x2, y2 = box
-                        print(f"    {j+1}. {class_name}: {score:.3f} "
-                              f"[{int(x1)}, {int(y1)}, {int(x2-x1)}, {int(y2-y1)}]")
-                    
-                    # Сохраняем результат
-                    result_image = cv_image.copy()
-                    for box, score, class_id in zip(boxes, scores, class_ids):
-                        x1, y1, x2, y2 = box
-                        class_name = class_names.get(class_id, f'class_{class_id}')
-                        
-                        # Рисуем bbox
-                        cv2.rectangle(result_image, (int(x1), int(y1)), 
-                                    (int(x2), int(y2)), (0, 255, 0), 2)
-                        
-                        # Подпись
-                        label = f'{class_name}: {score:.2f}'
-                        cv2.putText(result_image, label, (int(x1), int(y1) - 10),
-                                  cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-                    
-                    # Сохраняем
-                    save_path = results_dir / f'result_{img_path.name}'
-                    cv2.imwrite(str(save_path), result_image)
-                    print(f"  Сохранено: {save_path}")
-                    
-                else:
-                    print("  - Объекты не найдены")
-            else:
-                print("  - Результаты пусты")
-                
-        except Exception as e:
-            print(f"  ОШИБКА детекции: {e}")
-    
-    # Итоги
-    print(f"\n{'='*50}")
-    print("РЕЗУЛЬТАТЫ:")
-    print(f"Обработано изображений: {len(test_images)}")
-    print(f"Найдены объекты на: {total_detections} изображениях")
-    print(f"Результаты сохранены в: {results_dir}")
-    print("="*50)
-    
-    return True
-
-if __name__ == "__main__":
-    test_yolo12_model()
