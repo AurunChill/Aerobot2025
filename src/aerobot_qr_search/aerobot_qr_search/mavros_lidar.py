@@ -652,7 +652,7 @@ class Lidar(MavrosSensor):
         return points
 
     def get_room_data(self, 
-        distance_from_wall: float = 1,
+        distance_from_wall: float = 1, 
         b_step: float = 0.8,
         ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString, list[tuple[float, float]]]:
         """Process the current scan and produce room geometry, path.
@@ -675,7 +675,7 @@ class Lidar(MavrosSensor):
         # note: we map original start_thresh param to gap_diff implicitly
         filtered_ranges, filtered_angles, gaps = self.filtrate_find_gaps(
             ranges, angles,
-            start_thresh=1.5,    # used as gap_diff in Manhattan detector
+            start_thresh=2,    # used as gap_diff in Manhattan detector
             min_gap_width=1,
             max_gap_width=2.65
         )

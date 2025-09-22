@@ -16,16 +16,16 @@ launch_files=(
     "aerobot_third_test_mavros.launch.py"
     "aerobot_third_test.launch.py"
 )
-
+                                       
 # Вывод списка файлов
-echo "Доступные launch файлы:"
+echo "Доступные launch файлы:"                   
 for i in "${!launch_files[@]}"; do
     printf "%2d - %s\n" "$((i+1))" "${launch_files[$i]}"
 done
 
 # Запрос ввода от пользователя
 echo ""
-echo "Какой файл запустить?"
+echo "Какой файл запустить?"                  
 read -p "Ввод: " choice
 
 # Удаление пробелов из ввода
