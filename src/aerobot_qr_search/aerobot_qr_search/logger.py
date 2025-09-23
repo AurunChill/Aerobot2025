@@ -2,9 +2,6 @@ import logging
 from   datetime import datetime
 from   pathlib import Path
 
-from   rclpy.logging import RcutilsLogger
-
-
 class Colors:
     """ANSI color codes for console output."""
     RESET = '\033[0m'
@@ -34,7 +31,7 @@ class Colors:
 class CustomDroneLogger:
     """Custom logger wrapper with file logging and colorized console output."""
     
-    def __init__(self, ros_logger: RcutilsLogger, drone_name: str = "drone"):
+    def __init__(self, ros_logger, drone_name: str = "drone"):
         self.ros_logger = ros_logger
         self.drone_name = drone_name
         self.file_logger = self._setup_file_logger()
