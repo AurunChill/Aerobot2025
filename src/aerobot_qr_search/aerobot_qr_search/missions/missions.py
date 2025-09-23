@@ -1,132 +1,127 @@
 #!/usr/bin/env python3
-
 """
-Abstract base class for drone missions.
-
-Provides interface for mission-specific behavior.
+Abstract base class for drone missions (Fully asynchronous refactor).
 """
 
-from   abc import ABC, abstractmethod
+from abc import ABC, abstractmethod
 import time
-from   threading import Thread
-
-from   aerobot_qr_search.drone import Drone
-
+from aerobot_qr_search.drone import Drone
 
 class Mission(ABC):
-    """Abstract base class for all drone missions.
-
-    Defines the interface for mission implementation with high-frequency
-    control loop through on_setpoint_callback.
-
-    Attributes:
-        name (str): Name of the mission.
-        drone (Drone): Drone instance for hardware interaction.
-        logger (Logger): Logger instance for status reporting.
-        is_running (bool): Flag indicating if the mission is active.
-        start_time (float): Timestamp when mission started.
-    """
+    """Abstract base class for all drone missions, using a non-blocking, callback-based design."""
 
     def __init__(self, name: str, drone: Drone):
-        """Initialize the mission with name and drone reference.
-
-        Args:
-            name (str): Mission identifier.
-            drone (Drone): Drone object for sensor and control access.
-        """
         self.name = name
         self.drone = drone
         self.logger = drone.logger
         self.is_running = False
         self.start_time = None
-        self.mission_thread = None
-        self.setpoint_timer = None
+        
+        # Таймеры должны быть атрибутами класса, чтобы их не удалил сборщик мусора
+        self._init_timer = None
+        self._setpoint_timer = None
 
     def start(self):
-        """Start the mission execution."""
+        """Starts the mission by initiating the asynchronous initialization sequence."""
         if self.is_running:
             self.logger.warning(f"Mission {self.name} is already running")
             return
-        
+
         self.logger.info(f"Starting mission: {self.name}")
         self.is_running = True
         self.start_time = time.time()
         
-        # Start mission in separate thread
-        self.mission_thread = Thread(target=self._run_mission, daemon=True)
-        self.mission_thread.start()
-    
+        # Запускаем первый шаг асинхронной цепочки инициализации
+        self._initialize_offboard_sequence_step1_send_setpoints()
+
     def stop(self):
-        """Stop the mission execution."""
+        """Stops the mission execution and cleans up resources."""
         if not self.is_running:
             return
-        
+
         self.logger.info(f"Stopping mission: {self.name}")
         self.is_running = False
+
+        # Важно отменить все активные таймеры при остановке
+        if self._setpoint_timer and not self._setpoint_timer.is_canceled:
+            self._setpoint_timer.cancel()
+        if self._init_timer and not self._init_timer.is_canceled:
+            self._init_timer.cancel()
         
-        # Call mission cleanup
         self.on_mission_end()
-    
-    def _run_mission(self):
-        """Main mission execution loop."""
+
+    # --- Асинхронная цепочка инициализации ---
+
+    def _initialize_offboard_sequence_step1_send_setpoints(self):
+        """Step 1: Send initial setpoints to prepare for OFFBOARD mode."""
+        self.logger.info("Initializing OFFBOARD mode (Step 1: Sending initial setpoints)...")
+        
+        setpoints_to_send = 15  # Отправляем 1.5 секунды
+        self._init_counter = 0
+
+        def send_initial_setpoint_callback():
+            if self._init_counter < setpoints_to_send:
+                self.drone.position_sp.publish(0, 0, 1, 0)
+                self._init_counter += 1
+            else:
+                # После отправки всех setpoint'ов, отменяем этот таймер и переходим к следующему шагу
+                self._init_timer.cancel()
+                self._initialize_offboard_sequence_step2_set_mode()
+
+        self._init_timer = self.drone.node.create_timer(0.1, send_initial_setpoint_callback)
+
+    def _initialize_offboard_sequence_step2_set_mode(self):
+        """Step 2: Asynchronously call the set_mode service."""
+        self.logger.info("Step 2: Setting OFFBOARD mode...")
+        self.drone.set_mode_client.call_service_async(
+            custom_mode='OFFBOARD',
+            done_callback=self._set_mode_done_callback
+        )
+
+    def _set_mode_done_callback(self, future):
+        """Callback for when the set_mode service call is complete."""
         try:
-            # Initialize OFFBOARD mode
-            self._initialize_offboard()
+            response = future.result()
+            if not response.mode_sent:
+                raise RuntimeError("Failed to send OFFBOARD mode command.")
+            self.logger.info("OFFBOARD mode set successfully. Step 3: Arming drone...")
+            # Если успешно, переходим к следующему шагу
+            self._initialize_offboard_sequence_step3_arm_drone()
+        except Exception as e:
+            self.logger.error(f"Failed to set OFFBOARD mode: {e}")
+            self.stop()
+
+    def _initialize_offboard_sequence_step3_arm_drone(self):
+        """Step 3: Asynchronously call the arming service."""
+        self.drone.arming_client.call_service_async(
+            arm=True,
+            done_callback=self._arm_drone_done_callback
+        )
+
+    def _arm_drone_done_callback(self, future):
+        """Callback for when the arming service call is complete. This is the final initialization step."""
+        try:
+            response = future.result()
+            if not response.success:
+                raise RuntimeError("Arming was not successful.")
             
-            # Call mission start callback
+            self.logger.info("OFFBOARD mode active and drone armed. Mission is live!")
+            
+            # --- Инициализация завершена успешно ---
+            # Вызываем пользовательский хук начала миссии
             self.on_mission_start()
             
-            # Start high-frequency setpoint loop
-            self._start_setpoint_loop()
-            
-            # Keep mission running
-            while self.is_running:
-                time.sleep(0.1)
-                
+            # Запускаем основной цикл миссии через таймер
+            self._setpoint_timer = self.drone.node.create_timer(0.05, self.on_setpoint_callback) # 20Hz
+
         except Exception as e:
-            self.logger.error(f"Mission error: {e}")
+            self.logger.error(f"Failed to arm drone: {e}")
             self.stop()
-    
-    def _initialize_offboard(self):
-        """Initialize OFFBOARD mode and arm the drone."""
-        self.logger.info("Initializing OFFBOARD mode...")
-        
-        # Send initial setpoints to establish stream
-        for _ in range(10):
-            self.drone.position_sp.publish(0, 0, 1, 0)
-            time.sleep(0.1)
-        
-        # Set OFFBOARD mode
-        if not self.drone.set_mode_client.set_offboard_mode():
-            raise RuntimeError("Failed to set OFFBOARD mode")
-        
-        # Arm the drone
-        if not self.drone.arming_client.arm():
-            raise RuntimeError("Failed to arm drone")
-        
-        self.logger.info("OFFBOARD mode active and drone armed")
-    
-    def _start_setpoint_loop(self):
-        """Start the high-frequency setpoint publishing loop."""
-        def setpoint_callback():
-            while self.is_running:
-                
-                # Call mission-specific callback
-                self.on_setpoint_callback()
-                
-                # 20Hz update rate
-                time.sleep(0.05)
-        
-        # Start setpoint thread
-        setpoint_thread = Thread(target=setpoint_callback, daemon=True)
-        setpoint_thread.start()
-    
+
+    # --- Публичный интерфейс для дочерних классов миссий (остается без изменений) ---
+
     def get_elapsed_time(self) -> float:
-        """Get elapsed time since mission start.
-        
-        Returns:
-            float: Elapsed time in seconds.
-        """
+        """Get elapsed time since mission start."""
         if self.start_time is None:
             return 0.0
         return time.time() - self.start_time
