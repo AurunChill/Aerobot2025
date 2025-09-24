@@ -29,6 +29,10 @@ class States(Enum):
     LANDING = 'landing'
 
 
+def land_complete(res):
+    print('Land client is called')
+
+
 class QrMiss(Mission):
     """Mission for exploring environments and locating QR codes."""
 
@@ -412,7 +416,7 @@ class QrMiss(Mission):
                     if is_centered:
                         self.logger.info("Landing QR is perfectly centered. Proceeding to land.")
                         self.drone.height = 0.0
-                        self.drone.land_client.land()
+                        self.drone.land_client.land(land_complete)
                         self.state = States.LANDING
                         return
 
@@ -423,7 +427,7 @@ class QrMiss(Mission):
 
                     self.logger.info("Offset is small enough, proceeding to land")
                     self.drone.height = 0.0
-                    self.drone.land_client.land()
+                    self.drone.land_client.land(land_complete)
                     self.state = States.LANDING
 
                 else:
@@ -441,13 +445,13 @@ class QrMiss(Mission):
                         else:
                             self.logger.warning("No previous QR position saved, proceeding to land")
                             self.drone.height = 0.0
-                            self.drone.land_client.land()
+                            self.drone.land_client.land(land_complete)
                             self.state = States.LANDING
 
             except Exception as e:
                 self.logger.error(f"Error during alignment check: {e}")
                 self.drone.height = 0.0
-                self.drone.land_client.land()
+                self.drone.land_client.land(land_complete)
                 self.state = States.LANDING
 
     def _process_landing(self):
@@ -888,7 +892,7 @@ class QrMiss(Mission):
                     else:
                         self.logger.info("QR is already centered, proceeding to land")
                         self.drone.height = 0.0
-                        self.drone.land_client.land()
+                        self.drone.land_client.land(land_complete)
                         self.state = States.LANDING
                     return
 
@@ -931,7 +935,7 @@ class QrMiss(Mission):
         except Exception as e:
             self.logger.error(f"Error creating alignment path: {e}")
             self.drone.height = 0.0
-            self.drone.land_client.land()
+            self.drone.land_client.land(land_complete)
             self.state = States.LANDING
 
 
