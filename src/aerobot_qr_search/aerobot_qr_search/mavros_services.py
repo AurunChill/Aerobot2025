@@ -10,7 +10,7 @@ recommended pattern for calling services from within node callbacks (like timers
 or subscriptions) to prevent deadlocks.
 """
 
-from abc import ABC, abstractmethod
+from abc import ABC
 from typing import Callable
 
 from mavros_msgs.srv import CommandBool, CommandTOL, SetMode

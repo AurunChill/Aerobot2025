@@ -124,16 +124,6 @@ class Drone:
 
     def update_navigation(self):
         position = self.info_sens.position
-        
-        if isinstance(self.path, Point):
-            dx, dy = self.path.x - position.x, self.path.y - position.y
-            dist = math.sqrt(dx**2 + dy**2)
-            self.progress = (self._end_point_dist - dist) / self._end_point_dist
-            yaw = 0
-            if self.hold_yaw:
-                yaw = (90.0 - self.hold_yaw) % 360.0 if self.yaw_system.lower() == 'ned' else self.hold_yaw
-            self.position_sp.publish(self.path.x, self.path.y, self.height, math.radians(yaw))
-            return
 
         yaw_rate = self._calculate_yaw() if self.target_yaw or self.hold_yaw else 0
         
@@ -143,6 +133,19 @@ class Drone:
             vz = eval_f(1, self.max_vertical_speed * (height_error / self.HEIGHT_ERROR_DIST))
         else:
             vz = self.max_vertical_speed * math.copysign(1, height_error)
+
+        if isinstance(self.path, Point):
+            dx, dy = self.path.x - position.x, self.path.y - position.y
+            dist = math.sqrt(dx**2 + dy**2)
+            self.progress = (self._end_point_dist - dist) / self._end_point_dist
+            yaw = 0
+            if self.hold_yaw:
+                yaw = (90.0 - self.hold_yaw) % 360.0 if self.yaw_system.lower() == 'ned' else self.hold_yaw
+            if self.at_end:
+                self.velocity_sp.publish(0, 0, vz, yaw_rate)
+            else:
+                self.position_sp.publish(self.path.x, self.path.y, self.height, math.radians(yaw))
+            return
         
         if not self.path:
             self.velocity_sp.publish(0, 0, vz, yaw_rate)
@@ -189,7 +192,10 @@ class Drone:
             if self.hold_yaw:
                 yaw = (90.0 - self.hold_yaw) % 360.0 if self.yaw_system.lower() == 'ned' else self.hold_yaw
             x, y, z = self.path.coords[-1][0], self.path.coords[-1][1], self.height
-            self.position_sp.publish(x=x, y=y, z=z, yaw=math.radians(yaw))
+            if self.at_end:
+                self.velocity_sp.publish(0, 0, vz, yaw_rate)
+            else:
+                self.position_sp.publish(x=x, y=y, z=z, yaw=math.radians(yaw))
             return
 
         self.velocity_sp.publish(vx, vy, vz, yaw_rate)
