@@ -136,14 +136,14 @@ class Drone:
             return
 
         yaw_rate = self._calculate_yaw() if self.target_yaw or self.hold_yaw else 0
-        
+
         height_error = self.height - position.z
+        if abs(height_error) < 0.1:
+            vz = 0
         if abs(height_error) < self.HEIGHT_ERROR_DIST:
-            eval_f = max if height_error > 0 else min
-            vz = eval_f(1, self.max_vertical_speed * (height_error / self.HEIGHT_ERROR_DIST))
-        else:
-            vz = self.max_vertical_speed * math.copysign(1, height_error)
-        
+            vz = self.max_vertical_speed * (height_error / self.HEIGHT_ERROR_DIST)
+            vz = max(-self.max_vertical_speed, min(self.max_vertical_speed, vz))
+ 
         if not self.path:
             self.velocity_sp.publish(0, 0, vz, yaw_rate)
             return
