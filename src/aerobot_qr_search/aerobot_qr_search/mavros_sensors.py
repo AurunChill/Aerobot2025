@@ -14,6 +14,7 @@ from   typing import Optional
 
 from   geometry_msgs.msg import Vector3, Quaternion, PoseStamped, TwistStamped
 from   mavros_msgs.msg import Altitude
+from   sensor_msgs.msg import Imu
 from   rclpy.node import Node
 from   rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 
@@ -76,11 +77,26 @@ class AltitudeSensor(MavrosSensor):
     def monotonic_altitude(self) -> float:
         if self.data:
             return self.data.monotonic
+        
+    @property
+    def locale_altitude(self) -> float:
+        if self.data:
+            return self.data.local
 
     def subscribe_callback(self, data: Altitude) -> None:
         """Store incoming PoseStamped message."""
         self.data = data
 
+class ImuSensor(MavrosSensor):
+    TOPIC = '/mavros/imu/data'
+    msg_type = Imu
+
+    @property
+    def linear_velocity(self) -> Vector3:
+        return self.data.linear_acceleration
+
+    def subscribe_callback(self, data: Imu):
+        self.data = data
 
 class InfoSensor(MavrosSensor):
     """Subscriber for local position and orientation (PoseStamped)."""
@@ -100,6 +116,10 @@ class InfoSensor(MavrosSensor):
         result = Vector3()
         result.x, result.y, result.z = position.x, position.y, altitude
         return result
+    
+    @property
+    def loc_z(self) -> float:
+        return self.altitude.locale_altitude
     
     @property
     def orientation(self) -> Quaternion:

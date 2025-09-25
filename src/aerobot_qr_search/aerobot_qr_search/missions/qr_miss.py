@@ -36,15 +36,15 @@ def land_complete(res):
 class QrMiss(Mission):
     """Mission for exploring environments and locating QR codes."""
 
-    FLIGHT_HEIGHT = 1.7
+    FLIGHT_HEIGHT = 1.9
 
-    SCAN_DISTANCE_FROM_WALL = 1.05
-    SCAN_STEP = 0.7
+    SCAN_DISTANCE_FROM_WALL = 1.35
+    SCAN_STEP = 0.9
 
     GAP_INTERSECT_RADIUS = 1
-    GAP_APPROACH_DIST = 1.9
+    GAP_APPROACH_DIST = 2
 
-    PLANNER_WALL_OFFSET = 2
+    PLANNER_WALL_OFFSET = 1.75
 
     def __init__(self, drone: Drone):
         """Initialize the Qr mission with a given drone instance."""
@@ -226,6 +226,8 @@ class QrMiss(Mission):
                 # This case happens if no new path was found, but we don't meet the dead-end criteria
                 # (e.g., no QR code has been found yet). We just wait for the next state transition.
                 self.logger.info("Rescan did not find a new path segment. Waiting for next action.")
+                self._clear_room_data()
+                self.state = States.SCAN
 
     def _process_rescan(self):
         """Perform re-scan when at the end of the path."""
@@ -258,6 +260,8 @@ class QrMiss(Mission):
         - Rotate to align with target yaw if required.
         - Transition to gap scanning when gap is reached.
         """
+        self.logger.error(f'Target yaw condition: {self.drone.target_yaw is not None}')
+        self.logger.error(f'Drone at end and rotated: {self.drone.at_end} and {self.drone.rotated}')
         if self.drone.target_yaw is not None:
             current_yaw = self.drone.info_sens.get_yaw()
             current_yaw = (current_yaw + 180) % 360 - 180
