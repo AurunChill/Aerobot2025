@@ -19,6 +19,7 @@ class Drone:
     MAX_VERTICAL_SPEED = 12.0 # m/s
     SAFE_HORIZONTAL_SPEED = 0.25 # m/s
     SAFE_VERTICAL_SPEED = 0.55# m/s
+    EXTRA_HEIGHT_COEF = 0.2
 
     SLOW_DOWN_YAW_ANGLE = 45
     HEIGHT_ERROR_DIST = 1.0 
@@ -150,7 +151,7 @@ class Drone:
         if self.hold_yaw:
             yaw = (90.0 - self.hold_yaw) % 360.0 if self.yaw_system.lower() == 'ned' else self.hold_yaw
 
-        z_coord = ((self.height - self.info_sens.position.z) + self.info_sens.loc_z)
+        z_coord = ((self.height - self.info_sens.position.z) + self.info_sens.loc_z) + self.EXTRA_HEIGHT_COEF
         if isinstance(self.path, Point) and self._leading_line is None:
             dx, dy = self.path.x - position.x, self.path.y - position.y
             dist = math.sqrt(dx**2 + dy**2)
