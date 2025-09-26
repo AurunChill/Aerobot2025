@@ -1,6 +1,6 @@
 from   enum import Enum
 import math
-from   typing import override, Optional, Tuple, List
+from   typing import Optional, Tuple, List
 from   time import time
 from   collections import defaultdict, deque
 from   uuid import uuid4
@@ -29,7 +29,6 @@ class Room:
         self.cur_poly: Optional[Polygon] = polygon
         self.prev_poly: Optional[Polygon] = None
         self.full_poly: Optional[Polygon | MultiPolygon] = polygon
-        self.pois = [] # points of interest (when lidar max range is reached, but room is longer)
 
     def get_common_gap(self, other: 'Room') -> Optional[Gap]:
         for gp1 in self.gaps:
@@ -107,14 +106,16 @@ class States(Enum):
 
 
 class ObjMiss(Mission):
-    FLIGHT_HEIGHT = 2
+    FLIGHT_HEIGHT = 1.8
     BOUF_DIST_FROM_WALL = 1.35
     BOUF_STEP = 1
     GAP_INTERSECT_RADIUS = 1.5
-    GAP_APPROACH_DIST = 2.09
-    POI_MERGE_DISTANCE = 1
+    GAP_APPROACH_DIST = 1.5
     GAP_IN_RANGE = 1.5
     POLY_AREA_LIMIT = 7 # meters square
+
+    GAP_POS_ERROR = 0.24
+    GAP_HOLD_DIST = 0.8
 
     def __init__(self, drone: Drone):
         super().__init__(name="ObjMiss Mission :3", drone=drone)
@@ -133,11 +134,11 @@ class ObjMiss(Mission):
         self.mission_completed = False
 
         self.detector = YOLOShapeDetector(logger=self.logger)
+        self.detections: list[tuple[float, float]] = []
 
         self._obj_detection_timer = self.drone.node.create_timer(0.5, self._process_obj_detection)
         self._state_timer = time()
 
-    @override
     def on_mission_start(self):
         self.logger.warning('ObjMiss started!')
         self.drone.safe_speed = True
@@ -145,12 +146,10 @@ class ObjMiss(Mission):
         self.state = States.TAKEOFF
         self.drone.height = self.FLIGHT_HEIGHT
 
-    @override
     def on_mission_end(self):
         self.mission_completed = True
         self.logger.warning('ObjMiss ended!')
 
-    @override
     def on_setpoint_callback(self):
         if self.mission_completed:
             return
@@ -173,21 +172,32 @@ class ObjMiss(Mission):
             self.logger.info(f'Current state: {self.state}. Position: ({round(pos.x, 2)}, {round(pos.y, 2)}, {round(pos.z, 2)})')
             self._state_timer = time()
 
-    
     def _process_obj_detection(self):
         image = self.drone.camera_down.get_cv_image()
-        # if image is None:
-        #     return
+        if image is None:
+            return
         
-        # position = self.drone.info_sens.position
-        # roll, pitch = self.drone.info_sens.roll, self.drone.info_sens.pitch
-        # self.detector.hfov = self.drone.camera_down.hfov
-        # self.detector.vfov = self.drone.camera_down.vfov
-        # if self.detector.process_image(
-        #     cv_image=image, drone_position=(position.x, position.y, position.z),
-        #     drone_roll=roll, drone_pitch=pitch,
-        #     altitude=position.z
-        # ): self.logger.warning(f'Object detected!')
+        position = self.drone.info_sens.position
+        roll, pitch = self.drone.info_sens.roll, self.drone.info_sens.pitch
+        self.detector.hfov = self.drone.camera_down.hfov
+        self.detector.vfov = self.drone.camera_down.vfov
+        is_found, coords, image = self.detector.process_image(
+            cv_image=image, drone_position=(position.x, position.y, position.z),
+            drone_roll=roll, drone_pitch=pitch,
+            altitude=position.z
+        )
+        add_coords = []
+        if is_found:
+            self.logger.warning(f'Object detected!')
+            for coord in coords:
+                if coord in self.detections:
+                    continue
+                else:
+                    add_coords.append(coord)
+            self.detections += add_coords
+            self.detector.save_image(image=image)
+
+            
 
     def _process_takeoff(self):
         if self.drone.at_height and self.drone.stable:
@@ -214,14 +224,13 @@ class ObjMiss(Mission):
             self.rg.current_room = Room()
             self._add_room_to_graph(self.rg.current_room)
 
-        r, a, gaps, raw_poly, path, poi = self.drone.lidar.get_room_data(
+        r, a, gaps, raw_poly, path = self.drone.lidar.get_room_data(
             distance_from_wall=self.BOUF_DIST_FROM_WALL, b_step=self.BOUF_STEP
         )
 
         poly = self._handle_polygon(raw_poly)
         self._handle_gaps(gaps)
         path = self._handle_path(path)
-        self._handle_pois(poi)
 
         if poly.area < self.POLY_AREA_LIMIT:
             return
@@ -241,36 +250,6 @@ class ObjMiss(Mission):
             self.drone.path = path
             self.state = States.SEARCH
             return
-
-        if self.rg.current_room.pois and self.rg.current_room.full_poly:
-            pos = self.drone.info_sens.position
-            pos_xy = (pos.x, pos.y)
-            sorted_pois = sorted(self.rg.current_room.pois, key=lambda p: Utils.dist(pos_xy, p))
-            safe_poly = self.rg.current_room.full_poly.buffer(-0.5)
-
-            for poi_coords in sorted_pois:
-                poi_point = Point(poi_coords)
-                
-                if not safe_poly.is_empty and safe_poly.contains(poi_point):
-                    self.logger.info(f"POI {poi_coords} is inside safe zone, removing.")
-                    self.rg.current_room.pois.remove(poi_coords)
-                    continue
-
-                self.logger.info(f"Found valid POI to investigate: {poi_coords}")
-                path_to_poi = SafePolygonPlanner(self.rg.current_room.full_poly).find_path(
-                    start=pos_xy, goal=poi_coords
-                )
-
-                if path_to_poi and not path_to_poi.is_empty:
-                    final_dist = max(0, path_to_poi.length - 1.0)
-                    truncated_point = path_to_poi.interpolate(final_dist)
-                    path_coords = list(path_to_poi.coords)
-                    truncated_path = LineString(path_coords[:-1] + [truncated_point.coords[0]])
-                    
-                    self.drone.path = truncated_path
-                    self.state = States.MOVE_TO_POI
-                    self.rg.current_room.pois.remove(poi_coords)
-                    return
 
         self._add_room_to_graph(self.rg.current_room)
         path_to_target, target_gap, target_room = self._find_next_unexplored_gap()
@@ -338,28 +317,33 @@ class ObjMiss(Mission):
 
         if self.drone.at_end and self.drone.stable:
             self.state = States.ADJUST_AT_GAP
-            self.drone.path = None
 
     def _process_adjust_at_gap(self):
-        self.scan_position = self.drone.info_sens.position
-        self.scan_yaw = self.drone.info_sens.get_yaw()
-        _, _, gaps, _, _, _ = self.drone.lidar.get_room_data()
+        if self.drone.at_end:
+            gap = self.current_gap
+            position = self.drone.info_sens.position
+            yaw = self.drone.info_sens.get_yaw()
+            _, _, fresh_gaps, _, _ = self.drone.lidar.get_room_data()
+            updated_gap = gap 
+            for g in fresh_gaps:
+                global_gap = GlobalLocal.gap_to_global(g, position.x, position.y, yaw)
+                if global_gap.in_range(other=gap, radius=1): 
+                    updated_gap = global_gap
+                    self.current_gap = updated_gap 
+                    break
+            point1, point2 = updated_gap.find_approach_points(dist_from_center=self.GAP_HOLD_DIST)
+            approach_p, _ = self._choose_approach_points(point1, point2)
 
-        updated_gap = None
-        for scanned_gap in gaps:
-            global_gap = GlobalLocal.gap_to_global(scanned_gap, self.scan_position.x, self.scan_position.y, self.scan_yaw)
-            if self.current_gap and global_gap.in_range(self.current_gap, radius=1.0):
-                updated_gap = global_gap
-                break
-        
-        if updated_gap: self.current_gap = updated_gap
-        
-        p1, p2 = self.current_gap.find_approach_points(self.GAP_APPROACH_DIST)
-        drone_pos = (self.drone.info_sens.position.x, self.drone.info_sens.position.y)
-        crossing_point = p2 if Utils.dist(p1, drone_pos) < Utils.dist(p2, drone_pos) else p1
-        
-        self.drone.path = LineString([Point(drone_pos), Point(crossing_point)])
-        self.state = States.CROSS_GAP
+            point3, point4 = updated_gap.find_approach_points(dist_from_center=self.GAP_APPROACH_DIST)
+            _, fartherer_p = self._choose_approach_points(point3, point4)
+
+            self.logger.info(f'Position x={round(position.x, 2)} y={round(position.y, 2)}. Approach x={round(approach_p[0], 2)} y={round(approach_p[1], 2)}')
+            pos_error = self.GAP_POS_ERROR
+            if position.x + pos_error > approach_p[0] > position.x - pos_error and position.y + pos_error > approach_p[1] > position.y - pos_error:
+                self.drone.path = LineString([Point(position.x, position.y), Point(fartherer_p[0], fartherer_p[1])])
+                self.state = States.CROSS_GAP
+            else:
+                self.drone.path = Point(approach_p[0], approach_p[1])
 
     def _process_cross_gap(self):
         if self.drone.at_end and self.drone.stable:
@@ -398,7 +382,7 @@ class ObjMiss(Mission):
 
     def _process_land(self):
         if self.drone.at_height:
-            self.drone.land_client.land()
+            self.drone.land_client.land(land_cb)
             self.mission_completed = True
             self.state = None
 
@@ -451,24 +435,6 @@ class ObjMiss(Mission):
             self.rg.map = unary_union([self.rg.map, room.full_poly])
 
         return global_polygon
-
-    def _handle_pois(self, local_pois: List[Tuple[float, float]]):
-        current_room = self.rg.current_room
-        for poi in local_pois:
-            global_poi = GlobalLocal.to_global(
-                poi[0], poi[1], 
-                self.scan_position.x, self.scan_position.y, self.scan_yaw
-            )
-            
-            is_new_poi = True
-            for existing_poi in current_room.pois:
-                dist = math.hypot(global_poi[0] - existing_poi[0], global_poi[1] - existing_poi[1])
-                if dist < self.POI_MERGE_DISTANCE:
-                    is_new_poi = False
-                    break
-            
-            if is_new_poi:
-                current_room.pois.append(global_poi)
 
     def _handle_path(self, path: LineString) -> LineString:
         if path.is_empty: 
@@ -592,6 +558,32 @@ class ObjMiss(Mission):
             self.current_gap = target_gap
             self.state = States.MOVE_ROOM
 
+    def _choose_approach_points(self, point1: tuple, point2: tuple
+        ) -> tuple[tuple[float, float], tuple[float, float]]:
+        """
+        Selects which side of the gap is accessible from current room.
+
+        - If polygon exists, picks the approach point that lies inside.
+        - Otherwise defaults to (point1, point2).
+
+        Args:
+            point1, point2 (tuple): Candidate entry points.
+
+        Returns:
+            tuple: (approach_point, farther_point)
+        """
+        current_room = self.rg.current_room
+        if current_room.cur_poly:
+            p1_inside = current_room.cur_poly.contains(Point(point1))
+            p2_inside = current_room.cur_poly.contains(Point(point2))
+
+            if p1_inside and not p2_inside:
+                return point1, point2
+            elif p2_inside and not p1_inside:
+                return point2, point1
+
+        return point1, point2
+    
     
 class Utils:
     @staticmethod
@@ -622,3 +614,5 @@ class Utils:
         return math.hypot(p1[0] - p2[0], p1[1] - p2[1])
 
     
+def land_cb(res):
+    print('hura!')

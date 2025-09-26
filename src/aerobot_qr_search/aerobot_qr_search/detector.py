@@ -43,18 +43,18 @@ class YOLOShapeDetector:
         }
         
         self.color_shape_map = {
-            'sph_blue': ('Синий', 'Круг'),
-            'sph_green': ('Зеленый', 'Круг'),
-            'sph_red': ('Красный', 'Круг'),
-            'sph_yellow': ('Желтый', 'Круг'),
-            'sqr_blue': ('Синий', 'Квадрат'),
-            'sqr_green': ('Зеленый', 'Квадрат'),
-            'sqr_red': ('Красный', 'Квадрат'),
-            'sqr_yellow': ('Желтый', 'Квадрат'),
-            'tri_blue': ('Синий', 'Треугольник'),
-            'tri_green': ('Зеленый', 'Треугольник'),
-            'tri_red': ('Красный', 'Треугольник'),
-            'tri_yellow': ('Желтый', 'Треугольник')
+            'sph_blue': ('Blue', 'Circle'),
+            'sph_green': ('Green', 'Circle'),
+            'sph_red': ('Red', 'Circle'),
+            'sph_yellow': ('Yellow', 'Circle'),
+            'sqr_blue': ('Blue', 'Square'),
+            'sqr_green': ('Green', 'Square'),
+            'sqr_red': ('Red', 'Square'),
+            'sqr_yellow': ('Yellow', 'Square'),
+            'tri_blue': ('Blue', 'Triangle'),
+            'tri_green': ('Green', 'Triangle'),
+            'tri_red': ('Red', 'Triangle'),
+            'tri_yellow': ('Yellow', 'Triangle')
         }
         
         self.hfov = hfov
@@ -200,19 +200,20 @@ class YOLOShapeDetector:
     def process_image(
             self, cv_image: np.ndarray, drone_position: tuple[float, float, float], 
             drone_pitch: float = 0.0, drone_roll: float = 0.0, altitude: float = None
-        ):
+        ) -> tuple[bool, list[tuple[float, float]], np.ndarray]: # Returns is detected something on image and coords of object
         if cv_image is None:
-            return False
+            return False, [], None
         
         # Detect shapes
         boxes, scores, class_ids = self.detect_shapes(cv_image)
         # self.logger.debug(f"Detected {len(boxes)} shapes")
         
         if not boxes:
-            return False
+            return False, [], None
         
         # Create a copy of the image for drawing
         result_image = cv_image.copy()
+        result_coords = []
         
         # Process each detected shape
         for box, score, class_id in zip(boxes, scores, class_ids):
@@ -227,6 +228,7 @@ class YOLOShapeDetector:
                 drone_pitch, drone_roll, altitude
             )
             
+            result_coords.append((world_x, world_x))
             # Get information about the shape
             class_name = self.class_names.get(class_id, 'unknown')
             color, shape = self.color_shape_map.get(class_name, ('Unknown', 'Unknown'))
@@ -269,11 +271,9 @@ class YOLOShapeDetector:
                 
                 text_y -= (text_size[1] + 8)
         
-        # Save the result
-        self._save_detection_image(result_image)
-        return True
+        return True, result_coords, result_image
     
-    def _save_detection_image(self, image):
+    def save_image(self, image):
         """Save the image with detections to the results folder"""
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         self.detection_counter += 1

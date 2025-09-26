@@ -24,11 +24,7 @@ from   aerobot_qr_search.visualizer import Visualizer
 @dataclass
 class Gap:
     """Represents a detected gap (for example a doorway) from a LiDAR scan.
-    code Code
-    IGNORE_WHEN_COPYING_START
-    IGNORE_WHEN_COPYING_END
 
-        
     The gap is defined by two boundary points in XY and the corresponding
     start/end indices in the scan.
 
@@ -133,15 +129,10 @@ class Gap:
         p2 = adjust_point_distance(i2_x, i2_y)
         return p1, p2
 
-  
 
 class Lidar(MavrosSensor):
     """LiDAR / LaserScan wrapper for gap detection and path planning.
-    code Code
-    IGNORE_WHEN_COPYING_START
-    IGNORE_WHEN_COPYING_END
 
-        
     The class subscribes to the LaserScan topic and provides methods to
     preprocess the scan, detect gaps, build a room polygon (with virtual
     walls across gaps), and generate boustrophedon or perimeter paths.
@@ -214,10 +205,10 @@ class Lidar(MavrosSensor):
         return shifted_ranges, shifted_angles
 
     def filtrate_find_gaps(self, ranges: list = None, angles: list = None,
-                        start_thresh: float = 0.8,
-                        min_gap_width: float = 0.3, max_gap_width: float = 3.0) -> tuple:
+                    start_thresh: float = 0.8,
+                    min_gap_width: float = 0.3, max_gap_width: float = 3.0) -> tuple:
         """
-        Detect candidate gaps using a Manhattan-distance heuristic.
+        Detect candidate gaps using a Manhattan-distance heuristic with improved wall alignment.
 
         Args:
             ranges (list, optional): List of range measurements (meters)
@@ -238,7 +229,6 @@ class Lidar(MavrosSensor):
         if angles is None:
             angles = self.get_angles()
 
-        # Interpret start_thresh as the Manhattan jump threshold (gap_diff)
         gap_diff = start_thresh
 
         # Convert to Cartesian coordinates for distance calculations
@@ -259,6 +249,7 @@ class Lidar(MavrosSensor):
 
         i = 0
         n = len(x_coords)
+        
         # Main scan loop: examine consecutive point jumps
         while i < n - 1:
             # Manhattan distance between adjacent Cartesian samples
@@ -266,14 +257,20 @@ class Lidar(MavrosSensor):
 
             # Potential gap start: large jump AND range increases
             if manhattan_dist > gap_diff and ranges[i] < ranges[i + 1]:
-                gap_queue.append((x_coords[i], y_coords[i]))
-                gap_indices_queue.append(i)
+                # Refine the start point by checking wall direction
+                refined_start_idx = self._refine_gap_boundary(i, x_coords, y_coords, ranges, direction='start')
+                gap_queue.append((x_coords[refined_start_idx], y_coords[refined_start_idx]))
+                gap_indices_queue.append(refined_start_idx)
 
             # Potential gap end: large jump AND range decreases
             elif manhattan_dist > gap_diff and ranges[i] > ranges[i + 1]:
                 for j, gap_start in enumerate(gap_queue):
                     gap_start_idx = gap_indices_queue[j]
                     gap_end_idx = i + 1
+                    
+                    # Refine the end point by checking wall direction
+                    refined_end_idx = self._refine_gap_boundary(gap_end_idx, x_coords, y_coords, ranges, direction='end')
+                    gap_end_idx = refined_end_idx
 
                     # Euclidean width between candidate boundary points
                     gx = x_coords[gap_end_idx]
@@ -284,7 +281,7 @@ class Lidar(MavrosSensor):
                     if not (min_gap_width <= gap_width <= max_gap_width):
                         continue
 
-                    # Create Gap object using boundary coordinates and indices
+                    # Create Gap object using refined boundary coordinates and indices
                     gap = Gap(x1=gap_start[0], y1=gap_start[1],
                             x2=gx, y2=gy,
                             start_idx=gap_start_idx, end_idx=gap_end_idx)
@@ -309,6 +306,144 @@ class Lidar(MavrosSensor):
                 filtered_angles.append(angles[idx])
 
         return filtered_ranges, filtered_angles, gaps
+
+    def _refine_gap_boundary(self, initial_idx: int, x_coords: list, y_coords: list, 
+                            ranges: list, direction: str, window_size: int = 5) -> int:
+        """
+        Refine gap boundary point by analyzing local wall direction.
+        
+        Args:
+            initial_idx: Initial candidate boundary index
+            x_coords: List of x coordinates
+            y_coords: List of y coordinates  
+            ranges: List of range values
+            direction: 'start' or 'end' indicating which boundary we're refining
+            window_size: Number of points to analyze for wall direction
+            
+        Returns:
+            Refined boundary index that better aligns with wall direction
+        """
+        n = len(ranges)
+        
+        # Determine analysis window based on direction
+        if direction == 'start':
+            # For start point, look backwards to find wall direction
+            start_idx = max(0, initial_idx - window_size)
+            end_idx = initial_idx
+            points_to_analyze = list(range(start_idx, end_idx + 1))
+        else:  # direction == 'end'
+            # For end point, look forwards to find wall direction
+            start_idx = initial_idx
+            end_idx = min(n - 1, initial_idx + window_size)
+            points_to_analyze = list(range(start_idx, end_idx + 1))
+        
+        # Filter out invalid points (infinite ranges, etc.)
+        valid_points = []
+        for idx in points_to_analyze:
+            if (0 < idx < n and 
+                math.isfinite(ranges[idx]) and 
+                ranges[idx] > 0.1 and ranges[idx] < 50.0):  # reasonable range bounds
+                valid_points.append(idx)
+        
+        if len(valid_points) < 3:
+            return initial_idx  # Not enough points for reliable analysis
+        
+        # Calculate wall direction using linear regression on local points
+        try:
+            # Extract coordinates of valid points
+            x_vals = [x_coords[i] for i in valid_points]
+            y_vals = [y_coords[i] for i in valid_points]
+            
+            # Perform linear regression to find wall direction
+            wall_angle = self._calculate_wall_direction(x_vals, y_vals)
+            
+            # Find point that best aligns with wall direction
+            best_idx = self._find_best_aligned_point(valid_points, x_coords, y_coords, 
+                                                wall_angle, direction)
+            return best_idx
+            
+        except (ValueError, ZeroDivisionError):
+            return initial_idx  # Fallback to original index if calculation fails
+
+    def _calculate_wall_direction(self, x_vals: list, y_vals: list) -> float:
+        """
+        Calculate wall direction using linear regression.
+        
+        Returns:
+            Angle of wall direction in radians
+        """
+        n = len(x_vals)
+        if n < 2:
+            return 0.0
+        
+        # Calculate linear regression
+        sum_x = sum(x_vals)
+        sum_y = sum(y_vals)
+        sum_xy = sum(x * y for x, y in zip(x_vals, y_vals))
+        sum_x2 = sum(x * x for x in x_vals)
+        
+        denominator = n * sum_x2 - sum_x * sum_x
+        if abs(denominator) < 1e-10:
+            return math.atan2(y_vals[-1] - y_vals[0], x_vals[-1] - x_vals[0])
+        
+        # Calculate slope
+        slope = (n * sum_xy - sum_x * sum_y) / denominator
+        
+        return math.atan(slope)
+
+    def _find_best_aligned_point(self, candidate_indices: list, x_coords: list, 
+                            y_coords: list, wall_angle: float, direction: str) -> int:
+        """
+        Find the point that best aligns with the detected wall direction.
+        
+        Args:
+            candidate_indices: List of candidate indices to evaluate
+            x_coords: List of x coordinates
+            y_coords: List of y coordinates
+            wall_angle: Detected wall angle in radians
+            direction: 'start' or 'end'
+        
+        Returns:
+            Index of best aligned point
+        """
+        if len(candidate_indices) == 0:
+            return candidate_indices[0] if candidate_indices else 0
+        
+        # Calculate expected perpendicular direction (normal to wall)
+        perpendicular_angle = wall_angle + math.pi / 2
+        
+        # For each candidate point, calculate how well it aligns with expected wall position
+        best_score = float('inf')
+        best_idx = candidate_indices[0]
+        
+        # Use the median point as reference
+        ref_idx = candidate_indices[len(candidate_indices) // 2]
+        ref_x, ref_y = x_coords[ref_idx], y_coords[ref_idx]
+        
+        for idx in candidate_indices:
+            x, y = x_coords[idx], y_coords[idx]
+            
+            # Calculate vector from reference point to current point
+            dx = x - ref_x
+            dy = y - ref_y
+            
+            # Calculate expected position based on wall direction
+            if abs(dx) > 1e-10 or abs(dy) > 1e-10:
+                # Project vector onto wall direction
+                current_angle = math.atan2(dy, dx)
+                angle_diff = abs(current_angle - wall_angle)
+                
+                # Normalize angle difference to [0, pi/2]
+                angle_diff = min(angle_diff, math.pi - angle_diff)
+                
+                # Score based on alignment with wall (lower is better)
+                score = angle_diff
+                
+                if score < best_score:
+                    best_score = score
+                    best_idx = idx
+        
+        return best_idx
 
 
     def filtrate_gaps(self, filtered_ranges: list, filtered_angles: list, gaps: list) -> list:
@@ -454,9 +589,9 @@ class Lidar(MavrosSensor):
         return poly
 
     def boustrophedon_path(self, poly: Polygon, step: float,
-                        safety_margin: float = 1.0,
-                        corridor_margin: float = 0.5,
-                        corner_radius: float = 0.3) -> LineString:
+                          safety_margin: float = 1.0,
+                          corridor_margin: float = 0.5,
+                          corner_radius: float = 0.3) -> LineString:
         """
         Generates a smart boustrophedon path that aligns with walls and enters
         narrow corridors.
@@ -561,7 +696,7 @@ class Lidar(MavrosSensor):
             return rotate(path, angle, origin=coverage_poly.centroid, use_radians=False)
 
         return LineString()
-
+    
     def _find_best_path_angle(self, poly: Polygon) -> float:
         """
         Analyzes the polygon and finds the angle of its longest dimension using
@@ -633,50 +768,45 @@ class Lidar(MavrosSensor):
         corner_points.append(end)
         return corner_points
 
-    def define_pois(self, ranges: list[float], angles: list[float]) -> list[tuple[float, float]]:
-        points = []
-        sequence = []
-        for i in range(len(ranges)):
-            if ranges[i] >= self.get_range_max():
-                sequence.append(i)
-            elif sequence and ranges[i] < self.get_range_max():
-                if len(sequence) >= 5:
-                    ind = (sequence[0] + sequence[-1]) // 2
-                    r, a = ranges[ind], angles[ind]
-                    points.append((r * math.cos(a), r * math.sin(a)))
-                    sequence = []
-        if sequence:
-            ind = (sequence[0] + sequence[-1]) // 2
-            r, a = ranges[ind], angles[ind]
-            points.append((r * math.cos(a), r * math.sin(a)))
-        return points
-
     def get_room_data(self, 
-        distance_from_wall: float = 1, 
-        b_step: float = 0.8,
-        ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString, list[tuple[float, float]]]:
+        distance_from_wall: float = 1,
+        b_step: float = 0.8
+        ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString]:
         """Process the current scan and produce room geometry, path.
+
+        Изменено: вызывает filtrate_find_gaps (manhattan-подход) и затем filtrate_gaps
+        для отсева candidate gaps, которые не имеют стен около обоих концов.
         """
-        ranges = [r if r <= self.get_range_max() else self.get_range_max() for r in self.get_ranges()]
-        angles = self.get_angles()
+        ranges = np.asarray(self.get_ranges())
+        angles = np.asarray(self.get_angles())
+        if ranges.shape != angles.shape:
+            n = min(len(ranges), len(angles))
+            ranges = ranges[:n]
+            angles = angles[:n]
+
+        finite_mask = np.isfinite(ranges)
+        if not finite_mask.all():
+            ranges = ranges[finite_mask].tolist()
+            angles = angles[finite_mask].tolist()
+        else:
+            ranges = ranges.tolist()
+            angles = angles.tolist()
 
         if len(ranges) == 0:
             gaps = []
-            room_polygon = Polygon()
+            room_polygon = LineString()
             path = LineString()
-            return ranges, angles, gaps, room_polygon, path, []
+            return ranges, angles, gaps, room_polygon, path
 
         # shift scan
         ranges, angles = self.get_shifted_to_min_data(ranges=ranges, angles=angles)
-
-        pois = self.define_pois(ranges, angles)
 
         # detect gaps (manhattan style via our filtrate_find_gaps)
         # note: we map original start_thresh param to gap_diff implicitly
         filtered_ranges, filtered_angles, gaps = self.filtrate_find_gaps(
             ranges, angles,
-            start_thresh=2,    # used as gap_diff in Manhattan detector
-            min_gap_width=1,
+            start_thresh=0.8,    # used as gap_diff in Manhattan detector
+            min_gap_width=0.3,
             max_gap_width=2.65
         )
 
@@ -691,7 +821,7 @@ class Lidar(MavrosSensor):
         path = self.boustrophedon_path(
             room_polygon, b_step,
             safety_margin=distance_from_wall,
-            corridor_margin=distance_from_wall, 
+            corridor_margin=distance_from_wall * 0.65,
             corner_radius=0.3
         )
 
@@ -700,8 +830,8 @@ class Lidar(MavrosSensor):
             self.visualizer.update_lidar(filtered_ranges, filtered_angles, kept_gaps, room_polygon, path)
 
         # Return the shifted raw ranges/angles, the kept_gaps, and geometry
-        return ranges, angles, kept_gaps, room_polygon, path, pois
-
+        return ranges, angles, kept_gaps, room_polygon, path
+    
 
     def get_view_gap(self, drone_yaw_enu: float, view_deg_enu: float, fov_deg: int = 90) -> Optional[Gap]:
         """
@@ -780,5 +910,3 @@ class Lidar(MavrosSensor):
     def subscribe_callback(self, data: LaserScan) -> None:
         """Store the most recent LaserScan message."""
         self.data = data
-
-    

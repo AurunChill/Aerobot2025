@@ -24,7 +24,6 @@ class Mission(ABC):
     def start(self):
         """Starts the mission by initiating the asynchronous initialization sequence."""
         if self.is_running:
-            self.logger.warning(f"Mission {self.name} is already running")
             return
 
         self.logger.info(f"Starting mission: {self.name}")
@@ -43,9 +42,9 @@ class Mission(ABC):
         self.is_running = False
 
         # Важно отменить все активные таймеры при остановке
-        if self._setpoint_timer and not self._setpoint_timer.cancelled:
+        if self._setpoint_timer and not self._setpoint_timer.is_canceled:
             self._setpoint_timer.cancel()
-        if self._init_timer and not self._init_timer.cancelled:
+        if self._init_timer and not self._init_timer.is_canceled:
             self._init_timer.cancel()
         
         self.on_mission_end()
