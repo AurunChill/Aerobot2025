@@ -1,4 +1,4 @@
-from threading import Timer
+#!/usr/bin/env python3
 
 import rclpy
 from rclpy.node import Node
@@ -13,15 +13,23 @@ from aerobot_qr_search.visualizer import Visualizer
 class AerobotQrSearch(Node):
     def __init__(self, drone_name: str = 'uav1', debug: bool = True):
         super().__init__('aerobot_qr_search')
-        self.visualizer = Visualizer(vis_config=3)
+        self.visualizer = Visualizer()
         self.visualizer.start()
+        
         drone = Drone(
-            drone_name=drone_name,
+            drone_name=drone_name, 
             node=self,
             visualizer=self.visualizer
         )
-        mission = DebugMission(drone=drone) if debug else RaceMission(drone)
-        Timer(5.0, mission.start).start()
+        
+        self.mission = DebugMission(drone=drone) if debug else RaceMission(drone=drone)
+        
+        self.get_logger().info("Mission will start in 5 seconds...")
+        self.create_timer(3.5, self.start_mission_callback)
+
+    def start_mission_callback(self):
+        """One-shot timer callback to start the mission."""
+        self.mission.start()
 
 
 def main(args=None):
@@ -30,8 +38,9 @@ def main(args=None):
     try:
         rclpy.spin(navigator)
     except KeyboardInterrupt:
-        navigator.get_logger().info("Mission interrupted")
+        navigator.get_logger().info("Mission interrupted by user (Ctrl+C)")
     finally:
+        navigator.get_logger().info("Shutting down")
         navigator.destroy_node()
         rclpy.shutdown()
         cv2.destroyAllWindows()

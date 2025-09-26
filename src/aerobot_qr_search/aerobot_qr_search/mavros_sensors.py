@@ -13,6 +13,9 @@ import math
 from   typing import Optional
 
 from   geometry_msgs.msg import Vector3, Quaternion, PoseStamped, TwistStamped
+from   mavros_msgs.msg import Altitude
+from   sensor_msgs.msg import Imu
+from   nav_msgs.msg import Odometry
 from   rclpy.node import Node
 from   rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 
@@ -65,7 +68,25 @@ class MavrosSensor(ABC):
         update internal state accordingly.
         """
         raise NotImplementedError
+    
 
+class AltitudeSensor(MavrosSensor):
+    TOPIC = '/mavros/altitude'
+    msg_type = Altitude
+
+    @property
+    def monotonic_altitude(self) -> float:
+        if self.data:
+            return self.data.monotonic
+        
+    @property
+    def locale_altitude(self) -> float:
+        if self.data:
+            return self.data.local
+
+    def subscribe_callback(self, data: Altitude) -> None:
+        """Store incoming PoseStamped message."""
+        self.data = data
 
 class InfoSensor(MavrosSensor):
     """Subscriber for local position and orientation (PoseStamped)."""
@@ -75,11 +96,25 @@ class InfoSensor(MavrosSensor):
 
     def __init__(self, drone_name: str, node: Node) -> None:
         """Initialize local position subscriber."""
+        self.altitude = AltitudeSensor(drone_name=drone_name, node=node)
         super().__init__(drone_name=drone_name, node=node)
+
+    @property
+    def position_local(self) -> Vector3:
+        if self.data:
+            return self.data.pose.position
     
     @property
     def position(self) -> Vector3:
-        return self.data.pose.position
+        position = self.data.pose.position
+        altitude = self.altitude.monotonic_altitude
+        result = Vector3()
+        result.x, result.y, result.z = position.x, position.y, altitude
+        return result
+    
+    @property
+    def loc_z(self) -> float:
+        return self.altitude.locale_altitude
     
     @property
     def orientation(self) -> Quaternion:

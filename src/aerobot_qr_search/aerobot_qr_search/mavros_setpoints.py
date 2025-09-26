@@ -14,7 +14,6 @@ from   abc import ABC, abstractmethod
 import math
 
 from   geometry_msgs.msg import PoseStamped, TwistStamped
-from   mavros_msgs.msg import AttitudeTarget, Thrust
 from   rclpy.node import Node
 from   rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 from   std_msgs.msg import Header

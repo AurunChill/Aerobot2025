@@ -42,8 +42,6 @@ class Gap:
     y2: float
     start_idx: int
     end_idx: int
-    checked: bool = False
-    dist_to_drone: float = 0.0 
 
     @property
     def width(self) -> float:
@@ -207,10 +205,10 @@ class Lidar(MavrosSensor):
         return shifted_ranges, shifted_angles
 
     def filtrate_find_gaps(self, ranges: list = None, angles: list = None,
-                        start_thresh: float = 0.8,
-                        min_gap_width: float = 0.3, max_gap_width: float = 3.0) -> tuple:
+                    start_thresh: float = 0.8,
+                    min_gap_width: float = 0.3, max_gap_width: float = 3.0) -> tuple:
         """
-        Detect candidate gaps using a Manhattan-distance heuristic.
+        Detect candidate gaps using a Manhattan-distance heuristic with improved wall alignment.
 
         Args:
             ranges (list, optional): List of range measurements (meters)
@@ -231,7 +229,6 @@ class Lidar(MavrosSensor):
         if angles is None:
             angles = self.get_angles()
 
-        # Interpret start_thresh as the Manhattan jump threshold (gap_diff)
         gap_diff = start_thresh
 
         # Convert to Cartesian coordinates for distance calculations
@@ -252,6 +249,7 @@ class Lidar(MavrosSensor):
 
         i = 0
         n = len(x_coords)
+        
         # Main scan loop: examine consecutive point jumps
         while i < n - 1:
             # Manhattan distance between adjacent Cartesian samples
@@ -259,14 +257,20 @@ class Lidar(MavrosSensor):
 
             # Potential gap start: large jump AND range increases
             if manhattan_dist > gap_diff and ranges[i] < ranges[i + 1]:
-                gap_queue.append((x_coords[i], y_coords[i]))
-                gap_indices_queue.append(i)
+                # Refine the start point by checking wall direction
+                refined_start_idx = self._refine_gap_boundary(i, x_coords, y_coords, ranges, direction='start')
+                gap_queue.append((x_coords[refined_start_idx], y_coords[refined_start_idx]))
+                gap_indices_queue.append(refined_start_idx)
 
             # Potential gap end: large jump AND range decreases
             elif manhattan_dist > gap_diff and ranges[i] > ranges[i + 1]:
                 for j, gap_start in enumerate(gap_queue):
                     gap_start_idx = gap_indices_queue[j]
                     gap_end_idx = i + 1
+                    
+                    # Refine the end point by checking wall direction
+                    refined_end_idx = self._refine_gap_boundary(gap_end_idx, x_coords, y_coords, ranges, direction='end')
+                    gap_end_idx = refined_end_idx
 
                     # Euclidean width between candidate boundary points
                     gx = x_coords[gap_end_idx]
@@ -277,7 +281,7 @@ class Lidar(MavrosSensor):
                     if not (min_gap_width <= gap_width <= max_gap_width):
                         continue
 
-                    # Create Gap object using boundary coordinates and indices
+                    # Create Gap object using refined boundary coordinates and indices
                     gap = Gap(x1=gap_start[0], y1=gap_start[1],
                             x2=gx, y2=gy,
                             start_idx=gap_start_idx, end_idx=gap_end_idx)
@@ -302,6 +306,144 @@ class Lidar(MavrosSensor):
                 filtered_angles.append(angles[idx])
 
         return filtered_ranges, filtered_angles, gaps
+
+    def _refine_gap_boundary(self, initial_idx: int, x_coords: list, y_coords: list, 
+                            ranges: list, direction: str, window_size: int = 5) -> int:
+        """
+        Refine gap boundary point by analyzing local wall direction.
+        
+        Args:
+            initial_idx: Initial candidate boundary index
+            x_coords: List of x coordinates
+            y_coords: List of y coordinates  
+            ranges: List of range values
+            direction: 'start' or 'end' indicating which boundary we're refining
+            window_size: Number of points to analyze for wall direction
+            
+        Returns:
+            Refined boundary index that better aligns with wall direction
+        """
+        n = len(ranges)
+        
+        # Determine analysis window based on direction
+        if direction == 'start':
+            # For start point, look backwards to find wall direction
+            start_idx = max(0, initial_idx - window_size)
+            end_idx = initial_idx
+            points_to_analyze = list(range(start_idx, end_idx + 1))
+        else:  # direction == 'end'
+            # For end point, look forwards to find wall direction
+            start_idx = initial_idx
+            end_idx = min(n - 1, initial_idx + window_size)
+            points_to_analyze = list(range(start_idx, end_idx + 1))
+        
+        # Filter out invalid points (infinite ranges, etc.)
+        valid_points = []
+        for idx in points_to_analyze:
+            if (0 < idx < n and 
+                math.isfinite(ranges[idx]) and 
+                ranges[idx] > 0.1 and ranges[idx] < 50.0):  # reasonable range bounds
+                valid_points.append(idx)
+        
+        if len(valid_points) < 3:
+            return initial_idx  # Not enough points for reliable analysis
+        
+        # Calculate wall direction using linear regression on local points
+        try:
+            # Extract coordinates of valid points
+            x_vals = [x_coords[i] for i in valid_points]
+            y_vals = [y_coords[i] for i in valid_points]
+            
+            # Perform linear regression to find wall direction
+            wall_angle = self._calculate_wall_direction(x_vals, y_vals)
+            
+            # Find point that best aligns with wall direction
+            best_idx = self._find_best_aligned_point(valid_points, x_coords, y_coords, 
+                                                wall_angle, direction)
+            return best_idx
+            
+        except (ValueError, ZeroDivisionError):
+            return initial_idx  # Fallback to original index if calculation fails
+
+    def _calculate_wall_direction(self, x_vals: list, y_vals: list) -> float:
+        """
+        Calculate wall direction using linear regression.
+        
+        Returns:
+            Angle of wall direction in radians
+        """
+        n = len(x_vals)
+        if n < 2:
+            return 0.0
+        
+        # Calculate linear regression
+        sum_x = sum(x_vals)
+        sum_y = sum(y_vals)
+        sum_xy = sum(x * y for x, y in zip(x_vals, y_vals))
+        sum_x2 = sum(x * x for x in x_vals)
+        
+        denominator = n * sum_x2 - sum_x * sum_x
+        if abs(denominator) < 1e-10:
+            return math.atan2(y_vals[-1] - y_vals[0], x_vals[-1] - x_vals[0])
+        
+        # Calculate slope
+        slope = (n * sum_xy - sum_x * sum_y) / denominator
+        
+        return math.atan(slope)
+
+    def _find_best_aligned_point(self, candidate_indices: list, x_coords: list, 
+                            y_coords: list, wall_angle: float, direction: str) -> int:
+        """
+        Find the point that best aligns with the detected wall direction.
+        
+        Args:
+            candidate_indices: List of candidate indices to evaluate
+            x_coords: List of x coordinates
+            y_coords: List of y coordinates
+            wall_angle: Detected wall angle in radians
+            direction: 'start' or 'end'
+        
+        Returns:
+            Index of best aligned point
+        """
+        if len(candidate_indices) == 0:
+            return candidate_indices[0] if candidate_indices else 0
+        
+        # Calculate expected perpendicular direction (normal to wall)
+        perpendicular_angle = wall_angle + math.pi / 2
+        
+        # For each candidate point, calculate how well it aligns with expected wall position
+        best_score = float('inf')
+        best_idx = candidate_indices[0]
+        
+        # Use the median point as reference
+        ref_idx = candidate_indices[len(candidate_indices) // 2]
+        ref_x, ref_y = x_coords[ref_idx], y_coords[ref_idx]
+        
+        for idx in candidate_indices:
+            x, y = x_coords[idx], y_coords[idx]
+            
+            # Calculate vector from reference point to current point
+            dx = x - ref_x
+            dy = y - ref_y
+            
+            # Calculate expected position based on wall direction
+            if abs(dx) > 1e-10 or abs(dy) > 1e-10:
+                # Project vector onto wall direction
+                current_angle = math.atan2(dy, dx)
+                angle_diff = abs(current_angle - wall_angle)
+                
+                # Normalize angle difference to [0, pi/2]
+                angle_diff = min(angle_diff, math.pi - angle_diff)
+                
+                # Score based on alignment with wall (lower is better)
+                score = angle_diff
+                
+                if score < best_score:
+                    best_score = score
+                    best_idx = idx
+        
+        return best_idx
 
 
     def filtrate_gaps(self, filtered_ranges: list, filtered_angles: list, gaps: list) -> list:
@@ -446,83 +588,151 @@ class Lidar(MavrosSensor):
         
         return poly
 
-    def boustrophedon_path(self, poly: Polygon, step: float, angle: float = 0.0,
-                           safety_margin: float = 1.0, corner_radius: float = 0.3) -> LineString:
-        """Generate boustrophedon coverage path inside polygon.
-
-        The generated path respects a safety margin and inserts safe corner
-        transitions when direct straight connections would leave the safe area.
+    def boustrophedon_path(self, poly: Polygon, step: float,
+                          safety_margin: float = 1.0,
+                          corridor_margin: float = 0.5,
+                          corner_radius: float = 0.3) -> LineString:
+        """
+        Generates a smart boustrophedon path that aligns with walls and enters
+        narrow corridors.
 
         Args:
-            poly (Polygon): The room polygon.
-            step (float): Sweep step between adjacent boustrophedon lines.
-            angle (float): Rotation angle (degrees) used to align sweeps.
-            safety_margin (float): Safety margin from walls (meters).
-            corner_radius (float): Corner safety radius (meters).
+            poly (Polygon): Room polygon.
+            step (float): Step between parallel lines of the path.
+            safety_margin (float): Safe distance from walls in wide zones (for turns).
+            corridor_margin (float): Distance from walls for path generation (allows entering narrow places).
+            corner_radius (float): Radius for smoothing corners.
 
         Returns:
-            LineString: Path made of connected line segments (may be empty).
+            LineString: Final path for the drone.
         """
-        safe_poly = poly.buffer(-safety_margin)
-        if safe_poly.is_empty:
-            print(f"Area too small for safety margin {safety_margin}m")
+        if poly.is_empty:
             return LineString()
 
-        corner_safe_poly = poly.buffer(-(safety_margin + corner_radius))
-        if corner_safe_poly.is_empty:
-            corner_safe_poly = safe_poly
+        # 1. Automatically determine the best angle based on the longest wall
+        angle = self._find_best_path_angle(poly)
 
-        rotated = rotate(safe_poly, -angle, origin='centroid', use_radians=False)
-        corner_rotated = rotate(corner_safe_poly, -angle, origin='centroid', use_radians=False)
-        minx, miny, maxx, maxy = rotated.bounds
+        # 2. Create two safety polygons:
+        coverage_poly = poly.buffer(-corridor_margin)
+        if coverage_poly.is_empty:
+            self.logger.warning(f"Room is too narrow even for corridor_margin={corridor_margin}m")
+            return LineString()
 
+        primary_safe_poly = poly.buffer(-safety_margin)
+
+        # 3. Rotate polygons to work in aligned coordinate system
+        rotated_coverage = rotate(coverage_poly, -angle, origin='centroid', use_radians=False)
+        # Rotate primary safety polygon for checking connections
+        rotated_primary = rotate(primary_safe_poly, -angle, origin='centroid', use_radians=False)
+
+        minx, miny, maxx, maxy = rotated_coverage.bounds
+        if maxy <= miny:
+            return LineString()
+
+        # 4. Generate Y-coordinates for path lines (with clipping to bounds)
+        y_coords = [miny]
+        current_y = miny + step
+        while current_y < maxy:
+            y_coords.append(current_y)
+            current_y += step
+        y_coords.append(maxy)
+        if len(y_coords) >= 2 and (y_coords[-1] - y_coords[-2]) < 0.5:
+            y_coords.pop(-2)  # Remove the second-to-last line if it's too close to the last one
+
+        # 5. Build the path
         path_points = []
-        y = miny + step / 2.0
         flip = False
         prev_end_point = None
 
-        while y <= maxy - step / 2.0:
+        for y in y_coords:
             line = LineString([(minx - 1, y), (maxx + 1, y)])
-            intersection = rotated.intersection(line)
+            intersection = rotated_coverage.intersection(line)
 
             if not intersection.is_empty:
+                coords = []
                 if isinstance(intersection, LineString):
                     coords = list(intersection.coords)
-                else:
+                elif hasattr(intersection, 'geoms'):
                     segments = [g for g in intersection.geoms if isinstance(g, LineString)]
+                    if not segments:
+                        continue
                     segments.sort(key=lambda s: s.bounds[0], reverse=flip)
-                    coords = []
                     for seg in segments:
                         coords.extend(list(seg.coords))
 
                 if flip and coords:
                     coords.reverse()
 
-                if prev_end_point and coords:
-                    start_point = coords[0]
-                    direct_line = LineString([prev_end_point, start_point])
-                    if not corner_rotated.contains(direct_line):
-                        corner_points = self._create_safe_corner(prev_end_point, start_point, corner_rotated, corner_radius)
-                        path_points.extend(corner_points)
-                    else:
-                        path_points.append(start_point)
-
                 if coords:
+                    start_point = coords[0]
+                    if prev_end_point:
+                        direct_line = LineString([prev_end_point, start_point])
+
+                        # 6. SMART CONNECTION LOGIC
+                        # If direct connection is safe (inside wide polygon), use it
+                        if not rotated_primary.is_empty and rotated_primary.contains(direct_line):
+                            path_points.append(start_point)
+                        else:
+                            # Otherwise, we enter/exit a narrow corridor.
+                            # Build a safe turn, oriented by corridor geometry.
+                            corner_points = self._create_safe_corner(
+                                prev_end_point, start_point, rotated_coverage, corner_radius
+                            )
+                            path_points.extend(corner_points)
+
+                    # Add points of the current line
                     if not path_points:
                         path_points.extend(coords)
                     else:
                         path_points.extend(coords[1:])
+
                     prev_end_point = coords[-1]
 
                 flip = not flip
 
-            y += step
-
         if len(path_points) > 1:
             path = LineString(path_points)
-            return rotate(path, angle, origin=safe_poly.centroid, use_radians=False)
+            # 7. Return the path in the original coordinate system
+            return rotate(path, angle, origin=coverage_poly.centroid, use_radians=False)
 
         return LineString()
+    
+    def _find_best_path_angle(self, poly: Polygon) -> float:
+        """
+        Analyzes the polygon and finds the angle of its longest dimension using
+        the minimum rotated rectangle. This is more robust than finding the
+        longest single segment.
+
+        Args:
+            poly (Polygon): Room polygon.
+
+        Returns:
+            float: Angle in degrees for the optimal boustrophedon path.
+        """
+        if poly.is_empty or not hasattr(poly, 'exterior') or len(poly.exterior.coords) < 4:
+            return 0.0
+
+        # Get the minimum rotated rectangle that encloses the polygon
+        mrr = poly.minimum_rotated_rectangle
+        
+        x, y = mrr.exterior.coords.xy
+        coords = list(zip(x, y))
+
+        # Calculate the squared lengths of the two perpendicular sides
+        edge_1_len_sq = (coords[1][0] - coords[0][0])**2 + (coords[1][1] - coords[0][1])**2
+        edge_2_len_sq = (coords[2][0] - coords[1][0])**2 + (coords[2][1] - coords[1][1])**2
+
+        # Determine which edge is longer and find its angle
+        if edge_1_len_sq > edge_2_len_sq:
+            p1 = coords[0]
+            p2 = coords[1]
+        else:
+            p1 = coords[1]
+            p2 = coords[2]
+            
+        # Compute the angle of the longest side
+        angle_rad = math.atan2(p2[1] - p1[1], p2[0] - p1[0])
+        return math.degrees(angle_rad)
 
     def _create_safe_corner(self, start: tuple, end: tuple, safe_poly: Polygon, radius: float) -> list:
         """Create intermediate points for a safe corner transition.
@@ -560,7 +770,7 @@ class Lidar(MavrosSensor):
 
     def get_room_data(self, 
         distance_from_wall: float = 1,
-        b_step: float = 0.8, b_angle: float = 0.0
+        b_step: float = 0.8
         ) -> tuple[list[float], list[float], list[Gap], Polygon, LineString]:
         """Process the current scan and produce room geometry, path.
 
@@ -609,8 +819,9 @@ class Lidar(MavrosSensor):
 
         # build path
         path = self.boustrophedon_path(
-            room_polygon, b_step, b_angle,
+            room_polygon, b_step,
             safety_margin=distance_from_wall,
+            corridor_margin=distance_from_wall * 0.65,
             corner_radius=0.3
         )
 
