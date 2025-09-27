@@ -805,7 +805,7 @@ class Lidar(MavrosSensor):
         # note: we map original start_thresh param to gap_diff implicitly
         filtered_ranges, filtered_angles, gaps = self.filtrate_find_gaps(
             ranges, angles,
-            start_thresh=0.8,    # used as gap_diff in Manhattan detector
+            start_thresh=0.7,    # used as gap_diff in Manhattan detector
             min_gap_width=0.3,
             max_gap_width=2.65
         )

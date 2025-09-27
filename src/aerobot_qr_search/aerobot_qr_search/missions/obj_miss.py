@@ -60,6 +60,28 @@ class RoomGraph:
         self.map: Polygon | MultiPolygon = None
 
 
+    def find_path_between_rooms(self, start_room: Room, target_room: Room) -> List[Room]:
+        """Находит кратчайший путь между двумя комнатами через граф"""
+        if start_room == target_room:
+            return []
+            
+        queue = deque([(start_room, [])])
+        visited = set()
+        
+        while queue:
+            current_room, path = queue.popleft()
+            if current_room == target_room:
+                return path
+                
+            visited.add(current_room)
+            
+            for neighbor in self.graph.get(current_room, []):
+                if neighbor not in visited:
+                    queue.append((neighbor, path + [neighbor]))
+                    
+        return []  # Путь не найден
+
+
     def find_room_by_point(self, point: Point) -> Room | None:
         for room in self.graph.keys():
             if room.full_poly.intersects(point):
@@ -105,15 +127,15 @@ class States(Enum):
 
 class ObjMiss(Mission):
     FLIGHT_HEIGHT = 1.8
-    BOUF_DIST_FROM_WALL = 1.35
-    BOUF_STEP = 1
+    BOUF_DIST_FROM_WALL = 1.3
+    BOUF_STEP = 0.9
     GAP_INTERSECT_RADIUS = 1.25
-    GAP_APPROACH_DIST = 1.75
+    GAP_APPROACH_DIST = 1.45
     GAP_IN_RANGE = 1.25
     POLY_AREA_LIMIT = 7 # meters square
 
     GAP_POS_ERROR = 0.2
-    GAP_HOLD_DIST = 0.7
+    GAP_HOLD_DIST = 0.8
 
     OFFSET_ERROR = 0.4
     START_OBJ_ERROR = 0.6
@@ -294,7 +316,6 @@ class ObjMiss(Mission):
                 return
             self.current_gap = gap_to_cross
         
-        self.drone.path = None
         self.state = States.MOVE_TO_GAP
 
     def _process_move_to_gap(self):
@@ -357,9 +378,11 @@ class ObjMiss(Mission):
     def _process_cross_gap(self):
         if self.drone.at_end and self.drone.stable:
             next_room = None
+            
             if self.target_room_seq:
-                next_room = self.target_room_seq.pop(0)
+                next_room = self.target_room_seq.pop(0)  # Берем следующую комнату из пути
             else:
+                # Резервная логика, если последовательности нет
                 next_room = self.rg.find_room_by_gap(self.current_gap, self.GAP_IN_RANGE, exclude_room=self.rg.current_room)
                 if not next_room:
                     next_room = Room()
@@ -367,25 +390,60 @@ class ObjMiss(Mission):
                     self._add_room_to_graph(next_room)
 
             self.rg.current_room = next_room
+            
             if self.is_landing_run:
-                self._start_landing_sequence()
-                if self.state in [States.MOVE_LAND, States.LAND]:
-                    return
+                # Проверить, достигли ли комнаты посадки
+                landing_point = Point(0, 0)
+                if next_room.full_poly and next_room.full_poly.contains(landing_point):
+                    # Мы в финальной комнате - начать посадку
+                    self._start_landing_sequence()
+                elif self.target_room_seq:
+                    # Продолжить путь к следующей комнате
+                    next_next_room = self.target_room_seq[0]
+                    next_gap = next_room.get_common_gap(next_next_room)
+                    if next_gap:
+                        self.current_gap = next_gap
+                        self.state = States.MOVE_TO_GAP
+                    else:
+                        self.logger.error("Missing gap in path to home. Landing in place.")
+                        self.state = States.LAND
+                else:
+                    self.logger.error("Path to home incomplete. Landing in place.")
+                    self.state = States.LAND
             else:
                 if self.target_room_seq:
                     self.state = States.MOVE_ROOM
                 else:
                     self.state = States.SCAN
-            
-            self.drone.path = None
 
     def _process_move_land(self):
         if self.drone.at_end and self.drone.stable:
+            if self.room_detections:
+                for obj in self.room_detections.keys():
+                    sum_x, sum_y = 0, 0
+                    for distances in self.room_detections[obj]:
+                        sum_x += distances.x
+                        sum_y += distances.y
+                length = len(self.room_detections[obj])
+                x, y = round(sum_x / length, 2), round(sum_y / length, 2)
+                obj.position = Point(x, y)
+                
             self.drone.land_client.land(land_cb)
             self.mission_completed = True
             self.state = None
 
     def _process_land(self):
+        if self.room_detections:
+            for obj in self.room_detections.keys():
+                sum_x, sum_y = 0, 0
+                for distances in self.room_detections[obj]:
+                    sum_x += distances.x
+                    sum_y += distances.y
+            length = len(self.room_detections[obj])
+            x, y = round(sum_x / length, 2), round(sum_y / length, 2)
+            obj.position = Point(x, y)
+            self.detector.save_image(object=obj)
+    
         self.drone.land_client.land(land_cb)
         self.mission_completed = True
         self.state = None
@@ -512,24 +570,23 @@ class ObjMiss(Mission):
         
         return [], None, None
 
-
     def _start_landing_sequence(self):
         self.is_landing_run = True
         landing_point = Point(0, 0)
         
-        # Find the room containing the landing point.
+        # Найти комнату с точкой посадки
         landing_room = None
         for room in self.rg.graph.keys():
             if room.full_poly and room.full_poly.contains(landing_point):
                 landing_room = room
                 break
 
-        # Check if a landing point was found
         if landing_room is None:
             self.logger.error("Landing point (0,0) is outside of any known room. Landing in place.")
             self.state = States.LAND
             return
 
+        # Если уже в комнате посадки
         if self.rg.current_room == landing_room:
             self.logger.info("In landing room. Planning final approach.")
             planner = SafePolygonPlanner(self.rg.current_room.full_poly)
@@ -537,30 +594,34 @@ class ObjMiss(Mission):
                 start=(self.drone.info_sens.position.x, self.drone.info_sens.position.y), 
                 goal=(0, 0)
             )
-
             if final_path and not final_path.is_empty:
                 self.drone.path = final_path
                 self.state = States.MOVE_LAND
             else:
-                self.logger.error("Failed to plan final path to landing point (0,0). Landing in place now!")
                 self.state = States.LAND
-        else:
-            self.logger.info(f"Traveling to landing room {landing_room.id[:8]}.")
-            target_room = self.rg.find_room_by_point(point=Point(0, 0))
-            target_gap = None
-            min_dist = 1000
-            pos = self.drone.info_sens.position
-            for gap in target_room.gaps:
-                dist = math.hypot(gap.center[0] - pos.x, gap.center[1] - pos.y)
-                if dist < min_dist:
-                    min_dist = dist
-                    target_gap = gap
+            return
 
-            path_to_target, target_gap, target_room = self._find_next_unexplored_gap(target_gap=target_gap)
-            self.logger.info(f"Next target is a gap in room {target_room!r} at {target_gap.center}")
-            self.target_room_seq = path_to_target
-            self.current_gap = target_gap
-            self.state = States.MOVE_ROOM
+        # Найти путь через граф комнат
+        room_path = self.rg.find_path_between_rooms(self.rg.current_room, landing_room)
+        
+        if not room_path:
+            self.logger.error("No path to landing room found. Landing in place.")
+            self.state = States.LAND
+            return
+
+        # Взять первую комнату в пути и найти общий гэп
+        next_room = room_path[0]
+        common_gap = self.rg.current_room.get_common_gap(next_room)
+        
+        if not common_gap:
+            self.logger.error(f"No common gap between current room and next room in path.")
+            self.state = States.LAND
+            return
+
+        self.logger.info(f"Path to home: {len(room_path)} rooms via gap at {common_gap.center}")
+        self.target_room_seq = room_path  # Весь путь до комнаты посадки
+        self.current_gap = common_gap
+        self.state = States.MOVE_ROOM
 
     def _choose_approach_points(self, point1: tuple, point2: tuple
         ) -> tuple[tuple[float, float], tuple[float, float]]:

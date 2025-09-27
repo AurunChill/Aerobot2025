@@ -1,5 +1,8 @@
 from datetime import datetime
 from typing import TypeAlias
+from pathlib import Path
+import os
+import shutil
 
 from shapely import Point
 import cv2
@@ -30,15 +33,39 @@ class DObject:
 
 class ShapeDetector:
     def __init__(self, 
-        save_dir='/home/aurun/Firmware2/src/aerobot_qr_search/task2_data',
+        save_dir=None, 
     ):
         self.COLOR_FILTERS = {
             'Blue': {'channel': 'H', 'range': (90, 130)},
             'Green': {'channel': 'H', 'range': (40, 80)},
             'Red': {'channel': 'S', 'range': (200, 256)}
         }
+                
+        if save_dir is None:
+            current_dir = Path(__file__).resolve().parent
+            parent_dir = current_dir.parent
+            save_dir = parent_dir / 'task2_data'
+
         self.save_dir = save_dir
         self.detection_counter = 0
+
+        try:
+            if os.path.exists(self.save_dir):
+                for filename in os.listdir(self.save_dir):
+                    file_path = os.path.join(self.save_dir, filename)
+                    try:
+                        if os.path.isfile(file_path) or os.path.islink(file_path):
+                            os.unlink(file_path)
+                        elif os.path.isdir(file_path):
+                            shutil.rmtree(file_path)
+                    except Exception as e:
+                        print(f"Ошибка при удалении {file_path}: {e}")
+                print(f"Содержимое папки {self.save_dir} очищено")
+            else:
+                os.makedirs(self.save_dir, exist_ok=True)
+                print(f"Папка {self.save_dir} создана")
+        except Exception as e:
+            print(f"Ошибка при работе с папкой {self.save_dir}: {e}")
     
     def detect_square(
         self,
