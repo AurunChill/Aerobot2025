@@ -495,7 +495,7 @@ class Lidar(MavrosSensor):
         except Exception:
             logf = print
 
-        logf(f"[filtrate_gaps] Checking {len(gaps)} candidate gaps for nearby wall points (radius={radius} m).")
+        # logf(f"[filtrate_gaps] Checking {len(gaps)} candidate gaps for nearby wall points (radius={radius} m).")
         for gi, g in enumerate(gaps):
             # Endpoint coordinates
             x1, y1 = g.x1, g.y1
@@ -515,8 +515,8 @@ class Lidar(MavrosSensor):
 
             if has_near_p1 and has_near_p2:
                 kept.append(g)
-                logf(f"  GAP #{gi+1} ACCEPTED: indices[{g.start_idx}:{g.end_idx}], width={g.width:.3f} m, "
-                    f"p1_hits={len(idxs_p1)}, p2_hits={len(idxs_p2)}")
+                # logf(f"  GAP #{gi+1} ACCEPTED: indices[{g.start_idx}:{g.end_idx}], width={g.width:.3f} m, "
+                    # f"p1_hits={len(idxs_p1)}, p2_hits={len(idxs_p2)}")
             else:
                 reason_parts = []
                 if not has_near_p1:
@@ -524,7 +524,7 @@ class Lidar(MavrosSensor):
                 if not has_near_p2:
                     reason_parts.append("no pts near p2")
                 reason = ", ".join(reason_parts)
-                logf(f"  GAP #{gi+1} REJECTED: indices[{g.start_idx}:{g.end_idx}], width={g.width:.3f} m -> {reason}")
+                # logf(f"  GAP #{gi+1} REJECTED: indices[{g.start_idx}:{g.end_idx}], width={g.width:.3f} m -> {reason}")
 
         logf(f"[filtrate_gaps] Result: accepted {len(kept)} out of {len(gaps)} candidate gaps.")
         return kept

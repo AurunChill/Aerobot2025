@@ -1,288 +1,219 @@
 from datetime import datetime
-import math
-from pathlib import Path
+from typing import TypeAlias
 
+from shapely import Point
 import cv2
 import numpy as np
 
 
-class YOLOShapeDetector:
+Point3D: TypeAlias = tuple[float, float, float]
+Point2D: TypeAlias = tuple[float, float]
 
+
+class DObject:
+    def __init__(self, pts: np.array, type: str, color: str, position: Point, image: np.ndarray):
+        self.pts = pts
+        self.type = type
+        self.color = color
+        self.position = position
+        self.image = image
+
+    def __hash__(self):
+        return hash(self.color)
+    
+    def __repr__(self):
+        return f'{self.type} {self.color}: x={self.position.x} y={self.position.y}'
+    
+    def __str__(self):
+        return f'{self.type} {self.color}: x={self.position.x} y={self.position.y}'
+
+
+class ShapeDetector:
     def __init__(self, 
-        model_path='/home/aurun/Firmware2/src/aerobot_qr_search/yolo12n.onnx', 
-        save_dir='/home/aurun/Firmware2/src/aerobot_qr_search/task2_data/',
-        conf_threshold=0.5, nms_threshold=0.4, hfov=69.0, vfov=42.0,
-        logger=None
+        save_dir='/home/aurun/Firmware2/src/aerobot_qr_search/task2_data',
     ):
-        self.logger = logger
-        self.model_path = Path(model_path)
-        self.save_dir = Path(save_dir)
-        
-        self.save_dir.mkdir(parents=True, exist_ok=True)
-        
-        if not self.model_path.exists():
-            raise FileNotFoundError(f"Model not found: {self.model_path}")
-        
-        self.net = cv2.dnn.readNetFromONNX(str(self.model_path))
-        self.conf_threshold = conf_threshold
-        self.nms_threshold = nms_threshold
-        
-        self.class_names = {
-            0: 'sph_blue',
-            1: 'sph_green', 
-            2: 'sph_red',
-            3: 'sph_yellow',
-            4: 'sqr_blue',
-            5: 'sqr_green',
-            6: 'sqr_red',
-            7: 'sqr_yellow',
-            8: 'tri_blue',
-            9: 'tri_green',
-            10: 'tri_red',
-            11: 'tri_yellow'
+        self.COLOR_FILTERS = {
+            'Blue': {'channel': 'H', 'range': (90, 130)},
+            'Green': {'channel': 'H', 'range': (40, 80)},
+            'Red': {'channel': 'S', 'range': (200, 256)}
         }
-        
-        self.color_shape_map = {
-            'sph_blue': ('Blue', 'Circle'),
-            'sph_green': ('Green', 'Circle'),
-            'sph_red': ('Red', 'Circle'),
-            'sph_yellow': ('Yellow', 'Circle'),
-            'sqr_blue': ('Blue', 'Square'),
-            'sqr_green': ('Green', 'Square'),
-            'sqr_red': ('Red', 'Square'),
-            'sqr_yellow': ('Yellow', 'Square'),
-            'tri_blue': ('Blue', 'Triangle'),
-            'tri_green': ('Green', 'Triangle'),
-            'tri_red': ('Red', 'Triangle'),
-            'tri_yellow': ('Yellow', 'Triangle')
-        }
-        
-        self.hfov = hfov
-        self.vfov = vfov
-        
+        self.save_dir = save_dir
         self.detection_counter = 0
     
-    def detect_shapes(self, image: np.ndarray) -> tuple[list, list, list]:
-        """
-        Detect shapes in the given image.
+    def detect_square(
+        self,
+        approx: np.ndarray, 
+        area: float
+    ) -> bool:
+        if len(approx) < 4:
+          return False
+        x, y, w, h = cv2.boundingRect(approx)
+        aspect_ratio = w / float(h)
+        extent = area / (w * h)
+        return 0.8 < aspect_ratio < 2.0 and extent > 0.7
 
-        Args:
-            image (np.ndarray): RGB image (height, width, 3)
+    def detect_triangle(
+        self,
+        cnt: np.ndarray, 
+        area: float
+    ) -> bool:
+        retval, triangle = cv2.minEnclosingTriangle(cnt)
+        if triangle is None:
+          return False
+        tri_area = cv2.contourArea(np.int32(triangle))
+        return 0.75 < area / tri_area < 1.1
 
-        Returns:
-            tuple[list, list, list]: List of detected shapes, list of their colors and list of their types
-        """
+    def detect_circle(
+        self,
+        cnt: np.ndarray, 
+        area: float
+        ) -> tuple[int, int] | None:
+
+        (x0, y0), radius = cv2.minEnclosingCircle(cnt)
+        circle_area = np.pi * (radius ** 2)
+        roundness = area / circle_area
+        if 0.7 < roundness < 1.2:
+          return (int(x0), int(y0))
+        return None
+    
+    def get_objects(
+        self,
+        img: np.ndarray
+    ) -> list:
+        objects = []
+        s_img = img.shape[0] * img.shape[1]
+        contours, _ = cv2.findContours(img, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in contours:
+          area = cv2.contourArea(cnt)
+          if area < s_img*0.001:
+            continue
+          approx = cv2.approxPolyDP(cnt, 0.02 * cv2.arcLength(cnt, True), True)
+          M = cv2.moments(approx)
+          if M["m00"] != 0:
+            cx = int(M["m10"] / M["m00"])
+            cy = int(M["m01"] / M["m00"])
+          else:
+            cx, cy = 0, 0
+          
+          circle_center = self.detect_circle(cnt, area)
+          if circle_center:
+            objects.append(('Circle', circle_center))
+            continue
+
+          if self.detect_square(approx, area):
+            objects.append(('Square', (cx, cy)))
+            continue
+
+          if self.detect_triangle(cnt, area):
+            objects.append(('Triangle', (cx, cy)))
+            continue
+
+          objects.append((f"Polygon_{len(approx)}", (cx, cy)))
+
+        return objects
+
+    def find_objects( self, image: np.ndarray) -> list:
         if image is None:
-            return [], [], []
-        
-        blob = cv2.dnn.blobFromImage(image, 1/255.0, (640, 640), swapRB=True, crop=False)
-        self.net.setInput(blob)
-        
-        outputs = self.net.forward()
-        
-        return self._process_detections(outputs[0], image.shape[:2])
-    
-    def _process_detections(self, output: np.ndarray, image_shape: tuple[int, int]) -> tuple[list, list, list]:
-        """
-        Process detection output and return detected shapes, their colors and types.
+          return []
 
-        Args:
-            output (np.ndarray): Detection output from the neural network
-            image_shape (tuple[int, int]): Shape of the input image (height, width)
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        h, s, v = cv2.split(hsv)
 
-        Returns:
-            tuple[list, list, list]: List of detected shapes, list of their colors and list of their types
-        """
-        predictions = output.T  # (8, 8400) -> (8400, 8)
+        all_objects = []
+        used_mask = np.zeros(h.shape, dtype=np.uint8)
+
+        for color_name in self.COLOR_FILTERS:
+          channel, range = self.COLOR_FILTERS[color_name]['channel'], self.COLOR_FILTERS[color_name]['range']
+          if channel == "H":
+            mask = cv2.inRange(h, range[0], range[1])
+          else:
+            mask = cv2.inRange(s, range[0], range[1])
+          mask = cv2.bitwise_and(mask, cv2.bitwise_not(used_mask))
+
+          filtered = cv2.bitwise_and(image, image, mask=mask)
+          gray = cv2.cvtColor(filtered, cv2.COLOR_BGR2GRAY)
+          blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+          edges = cv2.Canny(blurred, 50, 150)
+          kernel = np.ones((5, 5), np.uint8)
+          closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
+          dilated = cv2.dilate(closed, kernel, iterations=1)
+
+          objs = self.get_objects(dilated)
+
+          """fig, axes = plt.subplots(1, 7, figsize=(21,4))
+          axes[0].imshow(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+          axes[0].set_title("Original")
+          axes[1].imshow(mask, cmap='gray')
+          axes[1].set_title("Mask")
+          axes[2].imshow(cv2.cvtColor(filtered, cv2.COLOR_BGR2RGB))
+          axes[2].set_title("Filtered")
+          axes[3].imshow(gray, cmap='gray')
+          axes[3].set_title("Gray")
+          axes[4].imshow(blurred, cmap='gray')
+          axes[4].set_title("Blurred")
+          axes[5].imshow(edges, cmap='gray')
+          axes[5].set_title("Edges")
+          axes[6].imshow(dilated, cmap='gray')
+          axes[6].set_title("Dilated")
+          for ax in axes:
+                ax.axis('off')
+          plt.suptitle(f"Color filter: {color_name}")
+          plt.show()"""
+
+          used_mask = cv2.bitwise_or(used_mask, mask)
+          range = 70
+          for typ, coord in objs:
+            pts = [
+              [coord[0] - range, coord[1] + range], [coord[0] + range, coord[1] + range],
+              [coord[0] + range, coord[1] - range], [coord[0] - range, coord[1] - range]
+            ]
+            all_objects.append((np.array(pts), coord, typ, color_name))
+
+        return all_objects
+
+    def save_image(self, object: DObject):
+        # Получаем координаты объекта
+        x, y = int(object.position.x), int(object.position.y)
+        line = f'{object.type} {object.color}: ({object.position.x:.1f}, {object.position.y:.1f})'
         
-        boxes = []
-        scores = []
-        class_ids = []
+        # Нормальный размер шрифта
+        font_scale = 0.7
+        thickness = 2
+        text_size = cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)[0]
         
-        for prediction in predictions:
-            # First 4 elements are bbox coordinates
-            cx, cy, w, h = prediction[:4]
-            
-            # Next 4 elements are scores for 12 classes
-            class_scores = prediction[4:16]
-            
-            # Find the class with the maximum score
-            max_score = np.max(class_scores)
-            class_id = np.argmax(class_scores)
-            
-            # Filter by confidence threshold
-            # self.logger.debug(f"Confidence: {max_score}")
-            if max_score >= self.conf_threshold:
-                # Convert coordinates from pixels to normalized values
-                x = int(cx - w/2)
-                y = int(cy - h/2)
-                width = int(w)
-                height = int(h)
-                
-                boxes.append([x, y, width, height])
-                scores.append(float(max_score))
-                class_ids.append(int(class_id))
+        # Позиция текста - в левом верхнем углу изображения
+        text_x = 10
+        text_y = 30
         
-        # Apply Non-Maximum Suppression
-        if len(boxes) > 0:
-            indices = cv2.dnn.NMSBoxes(boxes, scores, self.conf_threshold, self.nms_threshold)
-            
-            if len(indices) > 0:
-                indices = indices.flatten()
-                boxes = [boxes[i] for i in indices]
-                scores = [scores[i] for i in indices]
-                class_ids = [class_ids[i] for i in indices]
-        
-        return boxes, scores, class_ids
-    
-    def calculate_world_coordinates(self, bbox_center_px, image_shape, drone_position, 
-                                  drone_pitch=0.0, drone_roll=0.0, altitude=None):
-        img_height, img_width = image_shape
-        px_x, px_y = bbox_center_px
-        
-        # 1. Convert pixels to angles relative to the camera center
-        img_center_x = img_width / 2.0
-        img_center_y = img_height / 2.0
-        
-        # Offset from the center in pixels
-        offset_x_px = px_x - img_center_x
-        offset_y_px = px_y - img_center_y
-        
-        # Convert to angles (radians)
-        angle_x = (offset_x_px / (img_width / 2.0)) * math.radians(self.hfov / 2.0)
-        angle_y = (offset_y_px / (img_height / 2.0)) * math.radians(self.vfov / 2.0)
-        
-        # 2. Compensate for drone tilt (rotation matrix)
-        pitch_rad = math.radians(drone_pitch)
-        roll_rad = math.radians(drone_roll)
-        
-        # Create a unit direction vector from the camera
-        # In the camera coordinate system: X - right, Y - down, Z - forward
-        ray_x = math.tan(angle_x)
-        ray_y = math.tan(angle_y)  
-        ray_z = 1.0  # unit length forward
-        
-        # Apply the rotation matrix to compensate for drone tilt
-        # First rotate around Y (pitch), then around X (roll)
-        
-        # Rotate around Y axis (pitch)
-        ray_x_rot = ray_x * math.cos(pitch_rad) + ray_z * math.sin(pitch_rad)
-        ray_z_rot = -ray_x * math.sin(pitch_rad) + ray_z * math.cos(pitch_rad)
-        ray_y_rot = ray_y
-        
-        # Rotate around X axis (roll)
-        ray_x_final = ray_x_rot
-        ray_y_final = ray_y_rot * math.cos(roll_rad) - ray_z_rot * math.sin(roll_rad)
-        ray_z_final = ray_y_rot * math.sin(roll_rad) + ray_z_rot * math.cos(roll_rad)
-        
-        # 3. Project the ray onto the ground plane
-        height = altitude if altitude is not None else abs(drone_position[2])
-        
-        if ray_z_final <= 0:
-            # The ray is directed upwards or horizontally - projection is impossible
-            return None, None
-        
-        # Find the point of intersection of the ray with the ground plane
-        # Parameteric equation of the ray: P = drone_pos + t * ray_direction
-        # At z = 0 (ground): t = -drone_height / ray_z_final
-        t = -height / ray_z_final
-        
-        # Local coordinates of the point on the ground relative to the drone
-        local_x = ray_x_final * t
-        local_y = ray_y_final * t
-        
-        # 4. Convert to world coordinates (relative to the origin)
-        world_x = drone_position[0] + local_y  # local_y corresponds to forward in NED
-        world_y = drone_position[1] + local_x  # local_x corresponds to right in NED
-        
-        return world_x, world_y
-    
-    def process_image(
-            self, cv_image: np.ndarray, drone_position: tuple[float, float, float], 
-            drone_pitch: float = 0.0, drone_roll: float = 0.0, altitude: float = None
-        ) -> tuple[bool, list[tuple[float, float]], np.ndarray]: # Returns is detected something on image and coords of object
-        if cv_image is None:
-            return False, [], None
-        
-        # Detect shapes
-        boxes, scores, class_ids = self.detect_shapes(cv_image)
-        # self.logger.debug(f"Detected {len(boxes)} shapes")
-        
-        if not boxes:
-            return False, [], None
-        
-        # Create a copy of the image for drawing
-        result_image = cv_image.copy()
-        result_coords = []
-        
-        # Process each detected shape
-        for box, score, class_id in zip(boxes, scores, class_ids):
-            x, y, w, h = box
-            
-            # Center of bbox
-            bbox_center = (x + w // 2, y + h // 2)
-            
-            # Calculate world coordinates
-            world_x, world_y = self.calculate_world_coordinates(
-                bbox_center, cv_image.shape[:2], drone_position, 
-                drone_pitch, drone_roll, altitude
-            )
-            
-            result_coords.append((world_x, world_x))
-            # Get information about the shape
-            class_name = self.class_names.get(class_id, 'unknown')
-            color, shape = self.color_shape_map.get(class_name, ('Unknown', 'Unknown'))
-            
-            # Draw bbox
-            cv2.rectangle(result_image, (x, y), (x + w, y + h), (0, 255, 0), 3)
-            
-            # Prepare text
-            if world_x is not None and world_y is not None:
-                info_text = [
-                    f"Shape: {shape}",
-                    f"Color: {color}", 
-                    f"Coordinates:",
-                    f"x = {world_x:.2f} m",
-                    f"y = {world_y:.2f} m",
-                    f"Confidence: {score:.2f}"
-                ]
-            else:
-                info_text = [
-                    f"Shape: {shape}",
-                    f"Color: {color}",
-                    "Coordinates: n/a",
-                    f"Confidence: {score:.2f}"
-                ]
-            
-            # Draw text with background
-            text_y = y - 10
-            for line in info_text:
-                text_size = cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)[0]
-                
-                # Background for text
-                cv2.rectangle(result_image, 
-                             (x, text_y - text_size[1] - 5), 
-                             (x + text_size[0] + 10, text_y + 5), 
-                             (0, 0, 0), -1)
-                
-                # Text
-                cv2.putText(result_image, line, (x + 5, text_y), 
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-                
-                text_y -= (text_size[1] + 8)
-        
-        return True, result_coords, result_image
-    
-    def save_image(self, image):
-        """Save the image with detections to the results folder"""
+        color = (255, 255, 255)  # Белый по умолчанию
+
+        # Добавляем текст в левом верхнем углу
+        cv2.putText(
+            object.image, 
+            line, 
+            (text_x, text_y), 
+            cv2.FONT_HERSHEY_SIMPLEX, 
+            font_scale, 
+            color, 
+            thickness
+        )
+
+        # Рисуем точку в центре объекта
+        cv2.circle(object.image, (x, y), 6, color, -1)
+
+        # Рисуем рамку вокруг объекта (используем bounding box из pts)
+        if hasattr(object, 'pts') and object.pts is not None:
+            pts = object.pts.astype(int)
+            cv2.polylines(object.image, [pts], True, color, 2)
+
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         self.detection_counter += 1
         
         filename = f"detection_{timestamp}_{self.detection_counter:03d}.jpg"
-        filepath = self.save_dir / filename
-        
-        success = cv2.imwrite(str(filepath), image)
-        
+        filepath = f'{self.save_dir}/{filename}'
+
+        success = cv2.imwrite(str(filepath), object.image)
+
         if success:
             print(f"Detection saved: {filepath}")
         else:

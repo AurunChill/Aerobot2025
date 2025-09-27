@@ -167,7 +167,6 @@ class Visualizer:
             x0, y0 = pts[0, 0]
             cv2.putText(image, text, (int(x0), int(y0) - 10),
                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-            
 
     def _queue_update(self, data: Any, target_queue: queue.Queue) -> None:
         try:

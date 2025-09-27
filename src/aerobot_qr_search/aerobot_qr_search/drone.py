@@ -104,7 +104,7 @@ class Drone:
 
         distance = math.hypot(end.x - point.x, end.y - point.y)
 
-        return distance < 0.35 
+        return distance < 0.3 
     
     @property
     def rotated(self) -> bool:
