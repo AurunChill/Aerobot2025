@@ -129,6 +129,7 @@ class Drone:
     def update_navigation(self):
         position = self.info_sens.position
 
+        self.logger.error(f'Target yaw: {self.target_yaw}. Hold_yaw: {self.hold_yaw}')
         yaw_rate = self._calculate_yaw() if self.target_yaw or self.hold_yaw else 0
 
         height_error = self.height - self.info_sens.position.z
