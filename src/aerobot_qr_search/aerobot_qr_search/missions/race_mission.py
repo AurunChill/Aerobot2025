@@ -1,332 +1,401 @@
 import cv2
 import numpy as np
+from   enum import Enum
 import math
+import time
 
-from shapely.geometry import LineString, Point
+from   shapely.geometry import LineString, Point
 
-from aerobot_qr_search.drone import Drone
-from aerobot_qr_search.missions.missions import Mission
-from aerobot_qr_search.global_local import GlobalLocal
+from   aerobot_qr_search.drone import Drone
+from   aerobot_qr_search.missions.missions import Mission
+from   aerobot_qr_search.global_local import GlobalLocal
+from   aerobot_qr_search.detection import get_ring_height_adjustment
 
-CAM_ANGLE = np.radians(69), np.radians(42)
-IMG_SIZE = 1280, 720
-IMG_CENTER = 640, 360
-RELATIVE_SPEED = 1
-LINE_WIDTH = 0.132
-TEST_WAY = False
+
+class State(Enum):
+    TAKEOFF = 'takeoff'
+    FOLLOW_LINE = 'follow_line'
+    MOVE_LOG = 'avoid_log'
+    LAND = 'land'
+
 
 class RaceMission(Mission):
-    HEIGHT = 1
+    START_SPEED = 0.1
+    FORWARD_SPEED = 0.73 # 0.8 is safe
+    ADJUST_SPEED = 1.5
+    CORRECTION_ANGLE_CONST = 25
+
+    LOG_TRIGGER_DIST = 1.85
+    START_POINT_RANGE = 2.5
+
+    HEIGHT = 0.97
 
     def __init__(self, drone: Drone):
         super().__init__(name='Race mission', drone=drone)
-        self.status = 'takeoff'
-        self.hist_st = None
-        self.started = False
-        self.noda = self.drone.node.create_timer(0.5, self.drone.update_navigation)
-        self.st_x, self.st_y = 0, 0
+        self.state: State = None
+        self.is_started: bool = True
+        self.is_right = True
+
+        self._prev_angle = 0
+
+        self._state_timer = self.drone.node.create_timer(1, lambda: self.logger.info(f'Current state: {self.state}'))
+
+        self._switch_start_timer = self.drone.node.create_timer(30, self.switch_start_flag_cb)
+        self._detect_landing_timer = self.drone.node.create_timer(1, self.detect_landing_cb)
 
     def on_mission_start(self):
         self.drone.height = self.HEIGHT
         self.drone.safe_speed = True
-        self.path_angle = self.drone.info_sens.get_yaw()
-
-        self.logger.info(f"initial yaw: {self.path_angle}")
+        self.state = State.TAKEOFF
 
     def on_mission_end(self):
-        self.drone.height = 0
-        self.drone.safe_speed = True
-        self.path_angle = 0#self.drone.info_sens.get_yaw()
-        self.drone.land_client.land(fufu)
-
-        self.logger.info(f"End yaw: {self.path_angle}")
-
-    def try_pass_through(
-        self,
-        drone_pos: tuple[float, float, float],
-        drone_yaw_enu: float,
-        view_deg_enu: float,
-        drone_width: float,
-        min_safe_gap: float = 0.1
-    ) -> tuple [str, tuple[float, float]] | str:
-        """
-        lidar: Lidar объект
-        drone_yaw_enu: текущий yaw дрона (ENU градусы)
-        view_deg_enu: направление движения (ENU градусы)
-        drone_width: ширина дрона (м)
-        min_safe_gap: минимальный запас (м)
-        """
-
-        # gap = self.drone.lidar.get_view_gap(drone_yaw_enu, view_deg_enu, fov_deg=90)
-
-        # if gap is not None:
-        #     if gap.width < drone_width + min_safe_gap:
-        #         return "UP"
-
-        #     if gap.width - drone_width <= min_safe_gap * 3:
-        #         cx, cy = gap.center
-        #         return "FIX", (cx, cy)
-
-        return "CORRECT"
-
-    def get_hist(self, image, mask=None):
-        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-        hist = cv2.calcHist([hsv], [0, 1, 2], mask, [30, 32, 32], [0, 180, 0, 256, 0, 256])
-        cv2.normalize(hist, hist, alpha=0, beta=1, norm_type=cv2.NORM_MINMAX)
-        return hist
-
-    def is_start(self, image, threshold=0.3):
-        hist_img = self.get_hist(image)
-        dist = cv2.compareHist(self.hist_st, hist_img, method=cv2.HISTCMP_BHATTACHARYYA)
-        return dist < threshold
+        self.logger.warning('Mission is ended')
+        self._switch_start_timer.cancel()
+        self._detect_landing_timer.cancel()
+        while True:
+            pass
 
     def on_setpoint_callback(self):
-    
-        self.logger.debug(f'Z: {self.drone.info_sens.position.z}')
-
-        match self.status:
-            case 'takeoff':
-                if self.drone.at_height and self.drone.stable:
-                    self.logger.info('new status: find_path')
-                    self.status = 'follow'
-            case 'follow':
-                if self.hist_st is None:
-                    img = self.drone.camera_down.get_cv_image()
-                    self.hist_st = self.get_hist(img)
-                    self.st_x, self.st_y = self.drone.info_sens.position.x, self.drone.info_sens.position.y
-                else:
-                    if not self.started:
-                        new_x, new_y = self.drone.info_sens.position.x, self.drone.info_sens.position.y
-                        d = ((new_x - self.st_x)**2 + (new_y - self.st_y)**2)**0.5
-                        if d > 1.5:
-                            self.started = True
-                    if self.started and self.is_start(self.drone.camera_down.get_cv_image()):
-                        self.logger.info('new status: boarding')
-                        self.status = "boarding"
-                        self.on_mission_end()
-                    else:
-                        action = self.try_pass_through(
-                            drone_pos=(
-                            self.drone.info_sens.position.x,
-                            self.drone.info_sens.position.y,
-                            self.drone.info_sens.position.z,
-                            ),
-                            drone_yaw_enu=self.drone.info_sens.get_yaw(),
-                            view_deg_enu=self.path_angle,
-                            drone_width=0.3,
-                            min_safe_gap=0.1
-                        )
-
-                        if isinstance(action, str):
-                            if action == "UP":
-                                self.logger.warning("Lidar: Obstacle! Up!")
-                                current_pos = (
-                                    self.drone.info_sens.position.x,
-                                    self.drone.info_sens.position.y,
-                                    self.drone.info_sens.position.z
-                                )
-                                up_point = (
-                                    self.drone.info_sens.position.x,
-                                    self.drone.info_sens.position.y,
-                                    self.drone.info_sens.position.z + 0.1
-                                )
-                                if self.drone.path:
-                                    end_point = self.drone.path.coords[-1]
-                                    self.drone.path = self._make_path(up_point, end_point)
-                                else:
-                                    self.drone.path = Point(up_point)
-                            if action == "CORRECT":
-
-                                self.logger.debug("Lidar: Following")
-                                self.drone.abs_rotate_to(self.path_angle)
-                                self.logger.info('gooo')
-                                self._find_path()
-                            return
-
-                        elif isinstance(action, tuple):
-                            act, offset = action
-                            if act == "FIX":
-                                cx, cy = offset
-                                self.logger.info(f"Lidar: Fix: ({cx:.2f}, {cy:.2f})")
-                                current_pos = (
-                                    self.drone.info_sens.position.x,
-                                    self.drone.info_sens.position.y,
-                                    self.drone.info_sens.position.z
-                                )
-                                corrected_point = (current_pos[0] + cx, current_pos[1] + cy, current_pos[2])
-                                if self.drone.path:
-                                    end_point = self.drone.path.coords[-1]
-                                    corrected_point = (current_pos[0] + cx, current_pos[1] + cy, current_pos[2])
-                                    self.drone.path = self._make_path(corrected_point, end_point)
-                                else:
-                                    corrected_point = (current_pos[0] + cx, current_pos[1] + cy, current_pos[2])
-                                    self.drone.path = Point(corrected_point)
-                                return
-
-    def calculate_offset(self, pts, img_width, img_height, height_m=2.0) -> tuple[float, float, float]:
-        img_cx, img_cy = img_width / 2.0, img_height / 2.0
-        qr_cy = np.mean(pts[:, 0])
-        qr_cx = np.mean(pts[:, 1])
-
-        offset_x_px = qr_cx - img_cx
-        offset_y_px = qr_cy - img_cy
-
-        hfov = self.drone.camera_down.hfov
-        vfov = self.drone.camera_down.vfov
-        angle_x = (offset_x_px / (img_width / 2.0)) * math.radians(hfov / 2.0)
-        angle_y = (offset_y_px / (img_height / 2.0)) * math.radians(vfov / 2.0)
-
-        local_forward = math.tan(angle_y) * height_m
-        local_right = math.tan(angle_x) * height_m
-
-        yaw = self.drone.info_sens.get_yaw()
-        position = self.drone.info_sens.position
-
-        x, y = GlobalLocal.to_global_offset(
-            local_forward=local_forward, local_right=local_right,
-            yaw_deg=yaw
-        )
-        x += position.x
-        y += position.y
-
-        return x, y, self.HEIGHT
-    
-
-    def _find_path(self, SPEED=1):
-        image = self.drone.camera_down.get_cv_image()
-        if isinstance(image, np.ndarray):
-            self.logger.info('finding points')
-
-            drone_position = self.drone.info_sens.position.x, self.drone.info_sens.position.y, self.drone.info_sens.position.z
-            drone_yaw = self.drone.info_sens.get_yaw()
-            speed_on_img = IMG_SIZE[0] / (2 * np.tan((CAM_ANGLE[0] + CAM_ANGLE[1]) / 2)) * SPEED / drone_position[2]
-            line_width_on_image = IMG_SIZE[0] / (2 * np.tan(CAM_ANGLE[0] / 2)) * LINE_WIDTH / drone_position[2]
-            center = np.array((IMG_SIZE[1]/2, IMG_SIZE[0]/2))
-
-            points = get_line(image, line_width_on_image)
-            if len(points) > 1:
-
-                self.logger.info('Getted the line')
-
-                if TEST_WAY:
-                    points = filter_points(image, points, speed_on_img)
-                    cand = choose_point(points, speed_on_img)
-
-                else:
-                    cand = points[0]
-                
-                self.logger.debug(f'POINTS: {points}')
-                
-                self.logger.debug(f'CAND: {cand}')
-
-                if cand is not None:
-                    cand = np.array(cand)
-                    future_angle = _get_angle(tuple(center), tuple(cand))
-                    cand = self.calculate_offset(np.array([cand, cand, cand, cand]), IMG_SIZE[0], IMG_SIZE[1], self.drone.info_sens.position.z)
-
-                    self.drone.path = Point(cand)
-                    self.path_angle = future_angle + drone_yaw
-                    self.logger.debug(f'ROtate_TO:{future_angle}')
-
-    def _make_path(self, *points) -> LineString | None:
-        if any(points):
-            return LineString([Point(*p) for p in points if p])
-        return None
-
-
-
-import matplotlib.pyplot as plt
-def get_line(
-    image: np.ndarray,
-    line_width: int
-    ) -> np.ndarray:
-    binary = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    binary = 255 - binary
-    _, binary = cv2.threshold(binary, 254, 255, cv2.THRESH_BINARY)
-
-    fig, axes = plt.subplots(1, 5, figsize=(21,4))
-    axes[0].imshow(binary)
-    axes[0].set_title("binary")
-
-    k = line_width // 5
-    if k > 0:
-      for i in range(3):
-          kernel = np.ones((int(k), int(k)), np.uint8)
-          binary = cv2.erode(binary, kernel, cv2.BORDER_REFLECT)
-
-          axes[1+i].imshow(binary, cmap='gray')
-          axes[1+i].set_title("gray")
-
-    points = np.column_stack(np.where(binary > 0))
-
-    axes[4].imshow(image)
-    axes[4].plot(points[:, 1], points[:, 0])
-    axes[4].set_title("points")
-
-    for ax in axes:
-        ax.axis('off')
-    plt.show()
-
-    return points
-
-
-def filter_points(
-    image,
-    points,
-    speed: float,
-    max_angle_deg: int = 45
-    ) -> np.ndarray:
-
-    if len(points) == 0:
-      return []
-
-    filtered = []
-
-    c = 0
-
-    while len(filtered) < 1:
-        filtered = [points[0]]
-        for p in points[1:]:
-            if np.linalg.norm(p - filtered[-1]) >= speed/(2**c):
-              filtered.append(p)
+        if self.state is None:
+            return
         
-        print(c, filtered)
-        """plt.imshow(image)
-        plt.plot(filtered[:, 1], filtered[:, 0])
-        plt.show()"""
+        match self.state:
+            case State.TAKEOFF: self._process_takeoff()
+            case State.FOLLOW_LINE: self._process_follow_line()
+            case State.MOVE_LOG: self._process_move_log()
+            case State.LAND: self._process_land()
 
-        filtered = np.array([(y, x) for y, x in filtered if y < IMG_SIZE[1] / 2])
-        c += 1
-        """plt.imshow(image)
-        plt.plot(filtered[:, 1], filtered[:, 0])
-        plt.show()"""
+    def _process_takeoff(self):
+        self.logger.info(f'Height: {round(self.drone.info_sens.position.z, 1)}m/{self.HEIGHT}m')
+        self.drone.move(forward_speed=self.START_SPEED, side_speed=0)
+        if self.drone.at_height:
+            self._detect_timer = self.drone.node.create_timer(0.2, self.detect_callback_cb)
+            self.state = State.FOLLOW_LINE
+    
+    def _process_follow_line(self):
+        image = self.drone.camera_down.get_cv_image()
+        angle, adj_coef = self.line_adjustments(image=image)
 
-    return filtered
+        self.is_right = False if adj_coef < 0 else True
+        self._prev_angle = angle
+
+        self.drone.move(forward_speed=self.FORWARD_SPEED, side_speed=self.ADJUST_SPEED * adj_coef)
+        const = self.CORRECTION_ANGLE_CONST if angle > 0 else -self.CORRECTION_ANGLE_CONST
+        self.drone.rotate_to(degree=angle + const)
+
+    def _process_move_log(self):
+        self.drone.update_navigation()
+        if self.drone.at_end:
+            self.state = State.FOLLOW_LINE
+
+    def _process_land(self):
+        self.drone.update_navigation()
+        if self.drone.at_end:
+            self.state = None
+            self.drone.land_client.land(land_callback)
+            self.stop()
+
+    def detect_callback_cb(self):
+        if self.state in [State.MOVE_LOG]:
+            return
+        
+        front_image = self.drone.camera.get_cv_image()
+        
+        height_adjustment = get_ring_height_adjustment(front_image)
+        
+        if abs(height_adjustment) > 0:
+            current_height = self.drone.height
+            new_height = current_height + height_adjustment * 0.3  # Плавная коррекция
+            
+            new_height = max(0.5, min(2.5, new_height))
+            self.drone.height = new_height
+            
+            self.logger.info(f"Ring detected! Height adjustment: {height_adjustment:.2f}, New height: {new_height:.2f}m")
+        else:
+            self.drone.height = self.HEIGHT
+        
+        dc, ac = self.drone.lidar.get_near_obstacle_point()
+        okay_ang = 1 > ac > -1
+        width = self.drone.lidar.get_near_obst_width()
+
+        if width is None:
+            return
+        
+        self.logger.info(f'Near width: {round(width, 2)}')
+        
+        if width > 0.12 and dc < self.LOG_TRIGGER_DIST and okay_ang:
+            self.drone.abs_rotate_to(self.drone.info_sens.get_yaw())
+            position = self.drone.info_sens.position
+            if self.is_right:
+                self.drone.path = LineString([
+                    Point(position.x, position.y),
+                    self.get_relative_point(dc, 2),
+                    self.get_relative_point(dc + 1, 1.75),
+                    self.get_relative_point(dc + 1.25, 0.85)
+                ])
+            else:
+                self.drone.path = LineString([
+                    Point(position.x, position.y),
+                    self.get_relative_point(dc, -1.2),
+                    self.get_relative_point(dc + 1, -1),
+                    self.get_relative_point(dc + 1.25, 0.85)
+                ])
+            self.state = State.MOVE_LOG
+            
+
+    def detect_landing_cb(self):
+        position = self.drone.info_sens.position
+        land_dist = math.hypot(position.x, position.y)
+        if land_dist < self.START_POINT_RANGE and not self.is_started:
+            self.drone.path = Point(0, 0)
+            self.state = State.LAND
+
+    def switch_start_flag_cb(self):
+        self.logger.warning(f'Switching is_started flag to False!')
+        self.is_started = False
+        self._switch_start_timer.cancel()
+    
+
+    ############################
+    ########## HELPERS #########
+    ############################
+
+    def line_adjustments(self, image: np.ndarray) -> tuple[float, float]:
+        """
+        Определяет корректировки для следования по линии.
+        Возвращает (angle_correction, horizontal_coef), где:
+        - angle_correction: угол поворота в градусах для следования направлению линии
+        - horizontal_coef: коэффициент горизонтального смещения от -1 до 1
+        """
+        if image is None or image.size == 0:
+            return 0.0, 0.0
+        
+        try:
+            height, width = image.shape[:2]
+            
+            # 1. Предобработка изображения
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            
+            # Улучшение контраста
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+            enhanced = clahe.apply(gray)
+            
+            # Адаптивная бинаризация
+            binary = cv2.adaptiveThreshold(
+                enhanced, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, 
+                cv2.THRESH_BINARY_INV, 11, 2
+            )
+            
+            # Морфологические операции
+            kernel = np.ones((3, 3), np.uint8)
+            binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
+            binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+            
+            # 2. Находим линию в верхней части (для горизонтальной корректировки)
+            top_section_height = height // 3
+            top_section = binary[0:top_section_height, :]
+            top_pixels = np.where(top_section > 0)
+            
+            if len(top_pixels[0]) == 0:
+                return 0.0, 0.0
+            
+            # Центр линии в верхней части - используем все пиксели для большей стабильности
+            top_center_x = np.mean(top_pixels[1]) if len(top_pixels[1]) > 0 else width / 2
+            
+            # 3. Находим линию в нижней части (для определения угла)
+            bottom_section_height = height // 4  # Увеличили область для лучшего определения угла
+            bottom_section = binary[height - bottom_section_height:height, :]
+            bottom_pixels = np.where(bottom_section > 0)
+            
+            if len(bottom_pixels[0]) == 0:
+                # Если нет линии внизу, используем только горизонтальную корректировку
+                offset_x = top_center_x - (width / 2)
+                max_offset = width / 2
+                
+                # УЛУЧШЕННАЯ ФОРМУЛА: кубическая функция для более агрессивного отклика
+                normalized_offset = offset_x / max_offset
+                # Кубическая функция дает более сильный отклик при больших отклонениях
+                horizontal_coef = math.copysign(abs(normalized_offset) ** 1.5, normalized_offset) * 2.0
+                horizontal_coef = max(-1.0, min(1.0, horizontal_coef))
+                
+                return 0.0, -horizontal_coef
+            
+            # Центр линии в нижней части
+            bottom_center_x = np.mean(bottom_pixels[1]) if len(bottom_pixels[1]) > 0 else width / 2
+            
+            # 4. УЛУЧШЕННЫЙ РАСЧЕТ ГОРИЗОНТАЛЬНОГО КОЭФФИЦИЕНТА
+            image_center_x = width / 2
+            offset_x = top_center_x - image_center_x
+            max_offset = width / 2
+            
+            # НЕЛИНЕЙНАЯ ФОРМУЛА для более агрессивной коррекции:
+            normalized_offset = offset_x / max_offset
+            
+            # Комбинированная формула: линейная часть + кубическая для больших отклонений
+            if abs(normalized_offset) < 0.3:
+                # Малые отклонения - линейная коррекция
+                horizontal_coef = normalized_offset * 2.5
+            else:
+                # Большие отклонения - более агрессивная кубическая коррекция
+                horizontal_coef = math.copysign(abs(normalized_offset) ** 1.3, normalized_offset) * 2.2
+            
+            horizontal_coef = max(-1.0, min(1.0, horizontal_coef))
+            
+            # 5. УЛУЧШЕННЫЙ РАСЧЕТ УГЛА ПОВОРОТА
+            # Используем более точные координаты для вектора
+            top_y = top_section_height // 2  # Средняя точка верхней секции
+            bottom_y = height - bottom_section_height // 2  # Средняя точка нижней секции
+            
+            # Вектор от верхней точки к нижней
+            vector_x = bottom_center_x - top_center_x
+            vector_y = bottom_y - top_y
+            
+            # Вычисляем угол в радианах, затем в градусах
+            if abs(vector_y) > 10:  # Избегаем деления на ноль и малых значений
+                angle_rad = math.atan2(vector_x, vector_y)
+                angle_deg = math.degrees(angle_rad)
+            else:
+                angle_deg = 0.0
+            
+            # Ограничиваем угол разумными пределами и добавляем небольшой коэффициент усиления
+            angle_deg = max(-35.0, min(35.0, angle_deg * 1.2))
+            
+            # 6. ДОПОЛНИТЕЛЬНО: если угол большой, усиливаем горизонтальную коррекцию
+            if abs(angle_deg) > 15:
+                horizontal_coef *= 1.3
+                horizontal_coef = max(-1.0, min(1.0, horizontal_coef))
+            
+            return angle_deg, -horizontal_coef
+            
+        except Exception as e:
+            print(f"Error in line_adjustments: {e}")
+            return 0.0, 0.0
+        
+    def get_relative_point(self, forward_m: float, side_m: float) -> Point:
+        position = self.drone.info_sens.position
+        yaw = math.radians(self.drone.info_sens.get_yaw())
+
+        # Правильные формулы для смещения вперед и вбок
+        x_global = position.x + forward_m * math.sin(yaw) + side_m * math.cos(yaw)
+        y_global = position.y + forward_m * math.cos(yaw) - side_m * math.sin(yaw)
+
+        return Point(x_global, y_global)
+    
+    def calculate_perpendicular_point(self,
+            distance_to_tangent: float, angle_to_tangent: float, 
+            perpendicular_distance: float, side: str = 'left'
+    ) -> tuple[float, float]:
+        """
+        Вычисляет точку на перпендикуляре к касательной.
+        
+        Args:
+            distance_to_tangent: расстояние до точки касания
+            angle_to_tangent: угол до точки касания в радианах
+            perpendicular_distance: расстояние по перпендикуляру
+            side: 'left' или 'right' - с какой стороны от касательной
+        
+        Returns:
+            tuple[float, float]: (расстояние, угол) до вычисленной точки
+        """
+        # Вычисляем координаты точки касания в системе дрона
+        x_t = distance_to_tangent * math.cos(angle_to_tangent)
+        y_t = distance_to_tangent * math.sin(angle_to_tangent)
+        
+        # Единичный вектор касательной (направление касательной)
+        tangent_dir_x = -math.sin(angle_to_tangent)
+        tangent_dir_y = math.cos(angle_to_tangent)
+        
+        # Выбираем направление перпендикуляра в зависимости от стороны
+        if side == 'left':
+            # Перпендикуляр влево от касательной
+            perp_x = -tangent_dir_y
+            perp_y = tangent_dir_x
+        else:  # 'right'
+            # Перпендикуляр вправо от касательной  
+            perp_x = tangent_dir_y
+            perp_y = -tangent_dir_x
+        
+        # Вычисляем координаты точки на перпендикуляре
+        x_p = x_t + perpendicular_distance * perp_x
+        y_p = y_t + perpendicular_distance * perp_y
+        
+        # Вычисляем расстояние и угол до новой точки
+        distance_p = math.sqrt(x_p**2 + y_p**2)
+        angle_p = math.atan2(y_p, x_p)
+        
+        return distance_p, angle_p
 
 
-def _get_angle(
-    point1: tuple[float, float],
-    point2: tuple[float, float]
-) -> float:
+    def detect_ring_height_adjustment(self, front_camera_image: np.ndarray) -> float:
+        """
+        Detect ring in front camera and calculate height adjustment coefficient.
+        Returns: -1.0 (need to go down) to +1.0 (need to go up), 0.0 no adjustment
+        """
+        if front_camera_image is None or front_camera_image.size == 0:
+            return 0.0
+        
+        try:
+            # Convert to HSV for better color segmentation
+            hsv = cv2.cvtColor(front_camera_image, cv2.COLOR_BGR2HSV)
+            
+            # Define color range for ring (adjust these values based on your ring color)
+            # For orange/red rings typical in drone racing
+            lower_color1 = np.array([0, 100, 100])    # Red lower
+            upper_color1 = np.array([10, 255, 255])   # Red upper
+            lower_color2 = np.array([160, 100, 100])  # Red wrap-around
+            upper_color2 = np.array([180, 255, 255])
+            
+            # Create masks for both color ranges
+            mask1 = cv2.inRange(hsv, lower_color1, upper_color1)
+            mask2 = cv2.inRange(hsv, lower_color2, upper_color2)
+            ring_mask = cv2.bitwise_or(mask1, mask2)
+            
+            # Noise reduction
+            kernel = np.ones((5, 5), np.uint8)
+            ring_mask = cv2.morphologyEx(ring_mask, cv2.MORPH_OPEN, kernel)
+            ring_mask = cv2.morphologyEx(ring_mask, cv2.MORPH_CLOSE, kernel)
+            
+            # Find contours
+            contours, _ = cv2.findContours(ring_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            
+            if not contours:
+                return 0.0  # No ring detected
+            
+            # Find largest contour (assumed to be the ring)
+            largest_contour = max(contours, key=cv2.contourArea)
+            
+            # Filter by size to avoid noise
+            contour_area = cv2.contourArea(largest_contour)
+            if contour_area < 500:  # Minimum ring area threshold
+                return 0.0
+            
+            # Get bounding rectangle of the ring
+            x, y, w, h = cv2.boundingRect(largest_contour)
+            
+            # Calculate ring center
+            ring_center_y = y + h // 2
+            
+            # Get image center
+            image_center_y = front_camera_image.shape[0] // 2
+            
+            # Calculate vertical offset (normalized)
+            vertical_offset = (ring_center_y - image_center_y) / image_center_y
+            
+            # Apply non-linear response for better control
+            # If ring center is above image center (negative offset), drone needs to go up
+            # If ring center is below image center (positive offset), drone needs to go down
+            adjustment = -vertical_offset  # Invert because if ring is high, drone needs to go up
+            
+            # Limit adjustment range and apply dead zone for small errors
+            if abs(adjustment) < 0.1:  # Dead zone
+                return 0.0
+                
+            return max(-1.0, min(1.0, adjustment * 1.5))  # Apply gain and clamp
+            
+        except Exception as e:
+            self.logger.error(f"Ring detection error: {e}")
+            return 0.0
 
-    vector = - point2[0] + point1[0], point2[1] - point1[1]
-    return -np.degrees(np.arctan2(vector[0], vector[1]))
-
-
-def choose_point(
-    points,
-    speed: float
-    ) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None]:
-
-    if len(points) == 0:
-      return None
-
-    center = np.array((IMG_SIZE[0]/2, IMG_SIZE[1]/2))
-    distances = np.linalg.norm(points - center, axis=1)
-    idx_best = np.argmin(np.abs(distances - speed))
-    point = tuple(points[idx_best]) if len(points) > 0 else None
-
-    return point
-
-def fufu(res):
-    print("ILLUMINATY")
+       
+def land_callback(foo):
+    print('Land client is called')

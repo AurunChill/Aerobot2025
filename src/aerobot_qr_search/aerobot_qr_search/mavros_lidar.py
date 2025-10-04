@@ -832,61 +832,55 @@ class Lidar(MavrosSensor):
         # Return the shifted raw ranges/angles, the kept_gaps, and geometry
         return ranges, angles, kept_gaps, room_polygon, path
     
-
-    def get_view_gap(self, drone_yaw_enu: float, view_deg_enu: float, fov_deg: int = 90) -> Optional[Gap]:
-        """
-        Scans in a limited "Field of Interest" around a specific global angle
-        and returns the most prominent gap found. The drone's current yaw must be provided.
-
-        Args:
-            drone_yaw_enu (float): The current absolute yaw of the drone in ENU degrees.
-            view_deg_enu (float): The absolute ENU angle (in degrees) to look at.
-            fov_deg (int): The total field of view in degrees to scan (e.g., 90 means +/- 45°).
-
-        Returns:
-            Optional[Gap]: The widest Gap object found in the FoV, or None if no gap is found.
-        """
-        self.logger.info(f"Performing a focused scan at {view_deg_enu:.1f}° ENU with a {fov_deg}° FoV.")
+    def get_near_obstacle_point(
+            self, dist_threshold: float = 0.5, 
+            angle_threshold: float = 35
+        ) -> tuple[float, float]:
+        ranges = np.asarray(self.get_ranges())
+        angles = np.asarray(self.get_angles())
         
-        full_ranges = self.get_ranges()
-        full_angles_rad = self.get_angles()
+        # Фильтруем некорректные значения
+        finite_mask = np.isfinite(ranges)
+        ranges = ranges[finite_mask]
+        angles = angles[finite_mask]
+
+        limit_min = -1.3
+        limit_max = 1.3
+
+        ranges_filtered = []
+        angles_filtered = []
+        for i in range(len(ranges)):
+            if limit_min <= angles[i] <= limit_max:
+                ranges_filtered.append(ranges[i])
+                angles_filtered.append(angles[i])
+
+        ranges = np.array(ranges_filtered)
+        angles = np.array(angles_filtered)
+
+        if len(ranges) == 0:
+            return 1000, -2
         
-        view_ranges = []
-        view_angles = []
-
-        half_fov = fov_deg / 2.0
-        for r, angle_rad in zip(full_ranges, full_angles_rad):
-            if not math.isfinite(r):
-                continue
-            
-            scan_point_deg_enu = (drone_yaw_enu + math.degrees(angle_rad) + 360) % 360
-            
-            angle_diff = abs(scan_point_deg_enu - view_deg_enu)
-            if angle_diff > 180:
-                angle_diff = 360 - angle_diff
-            
-            if angle_diff <= half_fov:
-                view_ranges.append(r)
-                view_angles.append(angle_rad)
+        # Находим ближайшую точку (центральную)
+        min_idx = np.argmin(ranges)
+        center_range = ranges[min_idx]
+        center_angle = angles[min_idx]
         
-        if len(view_ranges) < 10:
-            self.logger.warning("Not enough LiDAR points in the focused view to detect a gap.")
-            return None
+        return center_range, center_angle
+    
 
-        filtered_r, filtered_a, candidate_gaps = self.filtrate_find_gaps(
-            ranges=view_ranges, angles=view_angles
-        )
-        final_gaps = self.filtrate_gaps(filtered_r, filtered_a, candidate_gaps)
-
-        if not final_gaps:
-            self.logger.warning("No gaps found in the focused view.")
-            return None
-
-        best_gap = max(final_gaps, key=lambda g: g.width)
-        self.logger.info(f"Focused scan found a gap with width {best_gap.width:.2f}m.")
+    def get_near_obst_width(self, dist_threshold: float = 0.5) -> tuple[float, float]:
+        ranges = self.get_ranges()
+        angles = self.get_angles()
         
-        return best_gap
-
+        ranges, angles = self.get_shifted_to_min_data(ranges, angles)
+        start, end = 0, None
+        for i in range(1, len(ranges)):
+            if abs(ranges[i] - ranges[i - 1]) > dist_threshold:
+                end = i - 1
+                start = Point(ranges[start] * math.cos(angles[start]), ranges[start] * math.sin(angles[start]))
+                end = Point(ranges[end] * math.cos(angles[end]), ranges[end] * math.sin(angles[end]))
+                return math.hypot(start.x - end.x, start.y - end.y)
+    
     def print_full_info(self) -> None:
         """Log a readable dump of the latest LiDAR metadata and stats."""
         self.logger.info('-' * 50)

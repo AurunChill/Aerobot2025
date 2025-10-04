@@ -129,13 +129,12 @@ class Drone:
     def update_navigation(self):
         position = self.info_sens.position
 
-        self.logger.error(f'Target yaw: {self.target_yaw}. Hold_yaw: {self.hold_yaw}')
         yaw_rate = self._calculate_yaw() if self.target_yaw or self.hold_yaw else 0
 
         height_error = self.height - self.info_sens.position.z
-        if abs(height_error) < 0.15:
-            vz = 0
-        elif abs(height_error) < self.HEIGHT_ERROR_DIST:
+        # if abs(height_error) < 0.15:
+        #     vz = 0
+        if abs(height_error) < self.HEIGHT_ERROR_DIST:
             vz = self.max_vertical_speed * (height_error / self.HEIGHT_ERROR_DIST)
         else:
             vz = self.max_vertical_speed * math.copysign(1, height_error)
@@ -167,6 +166,32 @@ class Drone:
             if self._point_index >= len(self._path_points):
                 self._leading_line = None
                 self.path = move_point
+
+    def move(self, forward_speed: float, side_speed: float):
+        """Двигаться вперед и вбок одновременно относительно текущей ориентации дрона"""
+        yaw_rate = self._calculate_yaw() if self.target_yaw or self.hold_yaw else 0
+        
+        current_yaw = math.radians(self.info_sens.get_yaw(system='ned'))
+
+        forward_vx = forward_speed * math.sin(current_yaw)
+        forward_vy = forward_speed * math.cos(current_yaw)
+        
+        side_vx = side_speed * math.cos(current_yaw)
+        side_vy = -side_speed * math.sin(current_yaw)
+        
+        vx = forward_vx + side_vx
+        vy = forward_vy + side_vy
+
+        height_error = self.height - self.info_sens.position.z
+        if abs(height_error) < 0.15:
+            vz = 0
+        elif abs(height_error) < self.HEIGHT_ERROR_DIST:
+            vz = self.max_vertical_speed * (height_error / self.HEIGHT_ERROR_DIST)
+        else:
+            vz = self.max_vertical_speed * math.copysign(1, height_error)
+        
+        # Публикуем суммарную скорость
+        self.velocity_sp.publish(vx, vy, vz, yaw_rate)
 
     def abs_rotate_to(self, target_deg: float, system: str = 'NED'):
         self.target_yaw = (target_deg + 180) % 360 - 180
